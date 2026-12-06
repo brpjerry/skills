@@ -257,8 +257,9 @@ class LocalTimes(unittest.TestCase):
         self.assertNotIn("20:35", out)
 
     # Bugs caught: 0, False positives: 0
-    def test_unparseable_or_missing_time_is_printed_as_given(self):
+    def test_local_time_handles_dst_midnight_and_fallbacks(self):
         self.assertEqual(p.local_time("2026-07-04T00:05:00+00:00"), "Jul 3, 2026 5:05 PM PDT")
+        self.assertEqual(p.local_time("2026-12-07T08:05:00Z"), "Dec 7, 2026 12:05 AM PST")
         self.assertEqual(p.local_time("garbage"), "garbage")
         self.assertEqual(p.local_time(""), "?")
 
