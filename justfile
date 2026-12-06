@@ -16,7 +16,7 @@ check:
 test:
     python3 -m unittest discover -s tests
 
-# Create a workspace: a directory you start claude/codex sessions in
+# Create a workspace: a directory you start claude/codex/agy sessions in
 new-workspace name:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -99,14 +99,29 @@ new-global-skill name:
     printf 'policy:\n  allow_implicit_invocation: false\n' > "$dir/agents/openai.yaml"
     echo "created $dir/SKILL.md; run just link-global to install it"
 
-# Link every global skill into ~/.claude/skills (Claude Code) and ~/.codex/skills (Codex)
+# Link global skills into ~/.claude/skills, ~/.codex/skills, and (auto-only) ~/.gemini/config/skills
 link-global:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
     for src in "$PWD"/global/*/; do
         src=${src%/}; name=${src##*/}
-        for dir in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "${CODEX_HOME:-$HOME/.codex}/skills"; do
+        dirs=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "${CODEX_HOME:-$HOME/.codex}/skills")
+        policy=$(python3 - "$src/SKILL.md" <<'PY'
+    import re, sys, yaml
+    with open(sys.argv[1]) as f:
+        text = f.read()
+    m = re.match(r"\A---\n(.*?)^---[ \t]*$", text, re.S | re.M)
+    fm = yaml.safe_load(m.group(1)) if m else {}
+    print("explicit" if isinstance(fm, dict) and fm.get("disable-model-invocation") else "auto")
+    PY
+        )
+        if [[ $policy == auto ]]; then
+            dirs+=("$HOME/.gemini/config/skills")
+        else
+            echo "skipped Antigravity for $name: explicit-only"
+        fi
+        for dir in "${dirs[@]}"; do
             dest="$dir/$name"
             if [[ -L $dest && $(readlink "$dest") == "$src" ]]; then
                 echo "already linked: $dest"
