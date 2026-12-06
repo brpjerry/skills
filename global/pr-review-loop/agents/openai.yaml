@@ -1,0 +1,5 @@
+interface:
+  short_description: "Open, review-loop and merge a PR on GitHub or Forgejo with an automatic reviewer"
+
+policy:
+  allow_implicit_invocation: true

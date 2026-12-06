@@ -1,0 +1,5 @@
+interface:
+  short_description: "Run a ticket backlog as parallel subagent PRs through review to merge, with owner gates"
+
+policy:
+  allow_implicit_invocation: true

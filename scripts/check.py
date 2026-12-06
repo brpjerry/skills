@@ -3,7 +3,8 @@
 
 A workspace is the repo root or any top-level directory with a skills/ folder
 (or the .claude/.agents symlinks that point at one). Skills in global/ are
-linked into the user-level skill folders and must be explicit-only.
+linked into the user-level skill folders and must declare the same invocation policy
+for both tools: explicit-only unless they opt in to implicit invocation on both sides.
 """
 import os
 import re
@@ -44,20 +45,28 @@ def check_layout(ws):
         err(claude, "must import @AGENTS.md so Claude Code sees the same instructions as Codex")
 
 
-def check_explicit_only(skill_dir, fm):
-    """A global skill loads in every session, so it may only run when invoked by name."""
-    if fm.get("disable-model-invocation") is not True:
-        err(skill_dir / "SKILL.md", "global skills must set disable-model-invocation: true")
+def check_invocation_policy(skill_dir, fm):
+    """A global skill loads in every session, so it must say how it may be invoked, the same way in both tools.
+
+    Explicit-only (the default for global skills): disable-model-invocation: true in SKILL.md and
+    policy.allow_implicit_invocation: false in agents/openai.yaml. A skill that should load on its own
+    opts in on both sides: no disable-model-invocation, and allow_implicit_invocation: true.
+    """
     oa = skill_dir / "agents" / "openai.yaml"
     try:
         policy = (yaml.safe_load(oa.read_text()) or {}).get("policy") or {}
     except (OSError, yaml.YAMLError):
         policy = {}
-    if policy.get("allow_implicit_invocation") is not False:
-        err(oa, "global skills must set policy.allow_implicit_invocation: false")
+    implicit = policy.get("allow_implicit_invocation")
+    if not isinstance(implicit, bool):
+        err(oa, "global skills must set policy.allow_implicit_invocation (false for explicit-only)")
+    elif implicit is False and fm.get("disable-model-invocation") is not True:
+        err(skill_dir / "SKILL.md", "explicit-only global skills must set disable-model-invocation: true")
+    elif implicit is True and fm.get("disable-model-invocation"):
+        err(skill_dir / "SKILL.md", "disable-model-invocation contradicts allow_implicit_invocation: true in agents/openai.yaml")
 
 
-def check_skill(skill_dir, explicit_only=False):
+def check_skill(skill_dir, is_global=False):
     """Return the skill's name if its SKILL.md is valid, else None."""
     md = skill_dir / "SKILL.md"
     if not md.is_file():
@@ -93,8 +102,8 @@ def check_skill(skill_dir, explicit_only=False):
     elif desc.lstrip().startswith("TODO"):
         err(md, "description is still the scaffold placeholder")
         ok = False
-    if explicit_only:
-        check_explicit_only(skill_dir, fm)
+    if is_global:
+        check_invocation_policy(skill_dir, fm)
     return name if ok else None
 
 
@@ -114,7 +123,7 @@ def main():
         check_layout(ws)
 
     global_dirs = sorted(p for p in GLOBAL.iterdir() if p.is_dir()) if GLOBAL.is_dir() else []
-    global_names = {name for d in global_dirs if (name := check_skill(d, explicit_only=True))}
+    global_names = {name for d in global_dirs if (name := check_skill(d, is_global=True))}
     shared = set()
     for d in skill_dirs(ROOT):
         if name := check_skill(d):

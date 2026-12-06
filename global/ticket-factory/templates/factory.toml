@@ -1,0 +1,40 @@
+# Ticket factory settings for this repo. The orchestrator reads this at every start and resume.
+
+repo = "OWNER/NAME"              # HOST/OWNER/NAME for Forgejo; must match `prloop.py doctor`
+base = "main"                    # branch PRs target
+checkout = "/abs/path/to/checkout"
+worktrees = ".worktrees"         # relative to checkout; keep it ignored (.git/info/exclude)
+branch = "{kind}/{id}-{slug}"    # e.g. fix/T12-hid-backoff, gui/REV-045-curve-options
+commit_style = "imperative subject, matching `git log` on the base"
+checks = []                      # every command must pass before each push, e.g. ["cargo test --workspace"]
+build_dir = ""                   # per-worktree build dir rule, e.g. "unset CARGO_TARGET_DIR; seed target/ with cp -a --reflink=auto from the checkout"
+
+# agent: each ticket agent runs the pr-review-loop itself and posts its own feedback; it never merges.
+# orchestrator: agents implement, push and open their PR, but never read or post reviews; the
+#   orchestrator saves reviews to files, triages, replies and sends fixes back (use when agents
+#   can't read the forge API). If agents can't open PRs either, the orchestrator opens them too.
+review_loop = "agent"
+merge_method = "squash"
+
+[limits]
+max_agents = 3      # implementation agents at once
+max_builds = 1      # heavy builds at once (count builds, not agents)
+preflight = ""      # must succeed before an agent that builds starts, e.g. a free-memory / no-CI-build check
+
+[models]
+default = ""        # model for ticket agents; a ticket's **Model:** line overrides it
+
+[live]
+# headless: agents never touch the live desktop, devices, audio or services; live checks go in the
+# PR under "Live verification needed" for the owner. Anything else must say exactly what is allowed.
+policy = "headless"
+
+[schedule]
+checkins = ""       # e.g. "every 5h at :10": resume procedure on a timer while the owner is away
+usage_check = ""    # command that prints remaining usage / rate limit, if this machine has one
+
+# One entry per owner review gate. The orchestrator stops after the listed tickets merge.
+[[gates]]
+name = "A"
+after = []          # ticket ids
+note = "foundations"
