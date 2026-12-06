@@ -17,12 +17,15 @@ skills.
 **Global skills** in `global/` are the exception: they're meant for other
 codebases. `just link-global` symlinks each one into `~/.claude/skills` and
 `~/.codex/skills`, so every Claude Code and Codex session can use them, and
-`git pull` here updates them. They run only when invoked by name
-(`/<name>` in Claude Code, `$<name>` in Codex).
+`git pull` here updates them. Most run only when invoked by name
+(`/<name>` in Claude Code, `$<name>` in Codex); the ones marked *auto* also
+load on their own when a task matches their description.
 
 | Global skill | What it does |
 |---|---|
 | `repo-maintainer` | Timer-driven maintainer for one repo (GitHub, Forgejo or plain git), run from your checkout of it. It merges verified Dependabot PRs (the only PRs it reviews), looks after its own PRs, refreshes forks (mirror, feature branches, integration branch), fixes inefficiencies, and writes a daily report. Runs are saved as sessions you can resume to ask for changes. Set it up with `/repo-maintainer setup` inside the checkout. |
+| `pr-review-loop` (*auto*) | Takes a PR on GitHub or Forgejo from opened to merged with an automatic reviewer: draft vs ready, waiting for the review of the current head, triaging findings (fix the real ones, decline the rest in one line), the feedback reply, and merging, including stacks. `scripts/prloop.py` does the forge side (`doctor`, `status`, `wait`, `review`, `watch`, `merge`). Machine settings, such as how to recognize your reviewer, go in `~/.config/pr-review-loop/config.toml`; see `scripts/config.example.toml`. |
+| `ticket-factory` (*auto*) | Orchestrates a backlog as parallel subagents: tickets in the repo's git-ignored `artifacts/`, one worktree, branch and PR per ticket through `pr-review-loop`, merges, owner review gates, and a ledger that lets a run survive usage limits and new sessions. Templates for the settings, agent brief, tickets, index and ledger are in `templates/`. |
 
 ## Layout
 
@@ -69,9 +72,12 @@ just test                          # tests in tests/, stdlib only
   because both load into every workspace session.
 - A workspace skill can't reuse a shared skill's name, and no skill can reuse a
   global skill's name.
-- Global skills load into every session on the machine, so they must be
-  explicit-only: `disable-model-invocation: true` in `SKILL.md` and
-  `policy.allow_implicit_invocation: false` in `agents/openai.yaml`.
-  `just check` enforces both. They keep their state outside this repo (for
+- Global skills load into every session on the machine, so they are
+  explicit-only by default: `disable-model-invocation: true` in `SKILL.md` and
+  `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. A global
+  skill that should load on its own (and be callable by subagents) opts in on
+  both sides instead: no `disable-model-invocation`, and
+  `allow_implicit_invocation: true`. Keep its description specific so it
+  doesn't trigger on unrelated work. `just check` enforces that the two agree. They keep their state outside this repo (for
   example under `~/.config` and `~/.local/state`).
 - Session output belongs in `<workspace>/work/`, which is gitignored.

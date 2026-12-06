@@ -1,0 +1,44 @@
+# pr-review-loop machine settings. Copy to ~/.config/pr-review-loop/config.toml and edit.
+# Every key is optional; without a file, any review on the head commit satisfies the gate.
+
+[reviewer]
+# Regex a review body must match to count as the automatic reviewer's. Needed when the
+# reviewer posts under your own account, so it can be told apart from human reviews.
+# Empty: every review counts.
+match = ''
+# Regex with a named group `sha`: the commit a review says it covered. Empty: use the
+# forge's own record of the review's commit (commit_id), which is right for most bots.
+sha_pattern = ''
+# Your replies to the reviewer contain this text near the top.
+feedback_marker = "Review feedback"
+# true if the reviewer asks for a feedback comment every round (and before merge).
+wants_feedback = false
+# Regexes (dot matches newline) removed when printing a review without --full.
+trim = []
+# How long `prloop.py wait` waits for a review of the head, and the poll interval.
+timeout_minutes = 75
+poll_seconds = 45
+# Review rounds before you stop and hand the PR back with what is still open.
+max_rounds = 5
+
+[posting]
+# First line of every PR body and comment you post; {model} is your model's name.
+# Empty: no fixed first line.
+first_line = ""
+
+[merge]
+method = "squash"       # squash, merge or rebase
+delete_branch = true    # delete the PR's branch after merging (same-repo PRs only)
+
+[github]
+hosts = ["github.com"]  # add GitHub Enterprise hosts here
+
+# Forgejo/Gitea servers. Hosts that `fj auth login` knows are found automatically,
+# including fj's host:port aliases; list a host here to set its API URL or token.
+# [forgejo.hosts."git.example.com"]
+# api = "https://git.example.com/api/v1"
+# token_env = "GIT_EXAMPLE_TOKEN"     # else the token fj stored
+
+# Per-repo overrides, keyed by OWNER/NAME.
+# [repos."owner/name"]
+# merge_method = "merge"

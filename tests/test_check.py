@@ -30,13 +30,14 @@ class GlobalSkills(unittest.TestCase):
         check.errors.clear()
         self.tmp.cleanup()
 
-    def skill(self, where, name, explicit=True, openai=True):
+    def skill(self, where, name, explicit=True, openai=True, implicit=False):
         d = self.root / where / name
         (d / "agents").mkdir(parents=True)
         flag = "disable-model-invocation: true\n" if explicit else ""
         (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Does a thing.\n{flag}---\n\n# {name}\n")
         if openai:
-            (d / "agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: false\n")
+            value = "true" if implicit else "false"
+            (d / "agents/openai.yaml").write_text(f"policy:\n  allow_implicit_invocation: {value}\n")
 
     def run_check(self):
         check.errors.clear()
@@ -55,6 +56,18 @@ class GlobalSkills(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("no-flag/SKILL.md" in e and "disable-model-invocation" in e for e in errors), errors)
         self.assertTrue(any("no-openai/agents/openai.yaml" in e for e in errors), errors)
+
+    # Bugs caught: 0, False positives: 0
+    def test_global_skill_may_opt_in_to_implicit_invocation_in_both_tools(self):
+        self.skill("global", "auto", explicit=False, implicit=True)
+        self.assertEqual(self.run_check(), (0, []))
+
+    # Bugs caught: 0, False positives: 0
+    def test_implicit_opt_in_must_not_contradict_the_claude_flag(self):
+        self.skill("global", "mixed", explicit=True, implicit=True)
+        rc, errors = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("mixed/SKILL.md" in e and "contradicts" in e for e in errors), errors)
 
     def test_names_cannot_collide_with_a_global_skill(self):
         self.skill("global", "tool")
