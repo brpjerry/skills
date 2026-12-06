@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -229,6 +230,38 @@ class Status(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("NOT MET", out)
         self.assertIn("stacked on it: #8", out)
+
+
+class LocalTimes(unittest.TestCase):
+    """Printed times are in the machine's time zone with AM/PM, not the forge's UTC stamps."""
+
+    def setUp(self):
+        self.old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+
+    def tearDown(self):
+        if self.old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = self.old_tz
+        time.tzset()
+
+    # Bugs caught: 0, False positives: 0
+    def test_status_and_review_print_local_12_hour_times(self):
+        api = FakeApi([pr()], reviews={7: [review(1, HEAD, "2026-12-06T20:35:48Z")]})
+        _, out = run(p.cmd_status, api, pr=7, json=False)
+        self.assertIn("latest Dec 6, 2026 12:35 PM PST covers", out)
+        _, out = run(p.cmd_review, api, pr=7, all=False, full=False, max_chars=None, out=None)
+        self.assertIn("at Dec 6, 2026 12:35 PM PST on", out)
+        self.assertNotIn("20:35", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_local_time_handles_dst_midnight_and_fallbacks(self):
+        self.assertEqual(p.local_time("2026-07-04T00:05:00+00:00"), "Jul 3, 2026 5:05 PM PDT")
+        self.assertEqual(p.local_time("2026-12-07T08:05:00Z"), "Dec 7, 2026 12:05 AM PST")
+        self.assertEqual(p.local_time("garbage"), "garbage")
+        self.assertEqual(p.local_time(""), "?")
 
 
 class Normalize(unittest.TestCase):
