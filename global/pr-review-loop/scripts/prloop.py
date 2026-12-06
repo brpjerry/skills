@@ -316,6 +316,17 @@ def when(ts):
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
+def local_time(ts):
+    """A forge timestamp in this machine's time zone, e.g. 'Dec 6, 2026 12:35 PM PST'."""
+    if not ts:
+        return "?"
+    t = when(ts)
+    if t == datetime.min.replace(tzinfo=timezone.utc):
+        return ts
+    t = t.astimezone()
+    return f"{t:%b} {t.day}, {t.year} {t.hour % 12 or 12}:{t:%M %p} {t.tzname() or ''}".rstrip()
+
+
 def is_reviewer(review, rcfg):
     pat = rcfg.get("match")
     return not pat or bool(re.search(pat, review["body"]))
@@ -394,7 +405,7 @@ def show_status(api, pr, g, kids, out=None):
     print(f"  state={pr['state']}{draft} merged={pr['merged']} mergeable={pr['mergeable']} "
           f"{pr['head_ref']} -> {pr['base_ref']} head={pr['head_sha'][:10]}", file=out)
     latest = g["latest"]
-    print(f"  reviews: {g['rounds']}" + (f", latest {latest['at']} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
+    print(f"  reviews: {g['rounds']}" + (f", latest {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
     if api.cfg["reviewer"].get("wants_feedback"):
         print(f"  feedback comments: {g['feedback_comments']}; latest review answered: {g['latest_answered']}", file=out)
     for k in kids:
@@ -439,7 +450,7 @@ def print_review(api, review, full, limit=None):
     if limit:
         body = body[:limit]
     sha = reviewed_sha(review, api.cfg["reviewer"])
-    return f"--- review {review['id']} by {review['author']} at {review['at']} on {sha[:10]} ---\n{body}\n"
+    return f"--- review {review['id']} by {review['author']} at {local_time(review['at'])} on {sha[:10]} ---\n{body}\n"
 
 
 def cmd_review(api, args):
