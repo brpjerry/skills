@@ -16,7 +16,7 @@ The loop: **push → wait for the review of that exact commit → verify each fi
 | `prloop.py wait N` | Polls until a review covers the head, then prints it. Exit 3 on timeout, 4 if the PR closed. Run it in the background. |
 | `prloop.py review N [--all] [--full] [--out FILE]` | Prints the latest review, trimmed (or all, or untrimmed), or saves it to a file for someone who can't reach the forge. |
 | `prloop.py watch [--every 60]` | Prints new reviews and comments on all open PRs; with `--every` it keeps going, which suits a monitor. |
-| `prloop.py merge N [--dry-run] [--method M]` | Refuses unless a review covers the head and the PR is open, not a draft and conflict-free. Retargets PRs stacked on it, merges pinned to the reviewed head, and deletes the branch. |
+| `prloop.py merge N [--dry-run] [--method M]` | Refuses unless a review covers the head, the PR is open, not a draft and conflict-free, and (with `reviewer.wants_feedback`) the latest review has a reply. Retargets PRs stacked on it, merges pinned to the reviewed head, and deletes the branch. |
 
 Settings live in `~/.config/pr-review-loop/config.toml`; `scripts/config.example.toml` documents every key. Without that file, any review on the head commit counts. Set `reviewer.match` when the reviewer posts as your own account, since then only its text tells it apart. Set `reviewer.sha_pattern` when it names the reviewed commit in its body. Set `reviewer.wants_feedback` when it asks for a reply every round. `posting.first_line` is the first line of everything you post (e.g. `From: {model}`).
 
@@ -26,7 +26,7 @@ The owner's own instructions (CLAUDE.md, AGENTS.md, the project's conventions) o
 
 - Branch from the freshly fetched base. One PR does one thing; keep it small.
 - **Ready vs draft:** marking a PR ready is what starts the reviewer. Open it ready only when it is done and you're about to run the loop. Everything else is a draft, including every PR in a stack except the bottom one. A stack that is all ready gets re-reviewed after every rebase.
-  - GitHub: `gh pr create -R OWNER/NAME --base B --head BR --body-file F [--draft]`, later `gh pr ready N`.
+  - GitHub: `gh pr create -R OWNER/NAME --base B --head BR --body-file F [--draft]`, later `gh pr ready N -R OWNER/NAME`.
   - Forgejo: `fj pr create -r OWNER/NAME --base B --head BR --body-file F "<title>"`. A `WIP: ` title prefix makes a draft; to mark it ready, remove the prefix with `fj pr edit OWNER/NAME#N title "<title>"`. Always name the repo, because `fj` can guess the server wrongly from the remote.
 - **Body:** `posting.first_line` if set, then a summary, each acceptance criterion with how it was verified (commands and results), and anything that needs a live or manual check you couldn't do. End with the attribution your instructions ask for.
 - Stacked PR: base it on the parent's branch, open it as a draft, and say in the body what it stacks on.
@@ -61,7 +61,7 @@ Post one PR comment per review round, even when there is nothing to fix. If `rev
 **Missed:** <what the review didn't catch, or "nothing I noticed">
 ```
 
-For follow-up rounds, add a `**Follow-up review**` section to a new comment in the same shape, numbered as the review numbers them. Post with `gh pr comment N -R OWNER/NAME --body-file F` or `fj pr comment OWNER/NAME#N --body-file F`. Write the body to a file whose name includes the PR number, and read it back before posting.
+For each follow-up round, post a new comment in the same shape, still headed `**Review feedback**` (or your `reviewer.feedback_marker`) near the top so `prloop.py` counts it as the reply. Put the findings under a `**Follow-up review**` section, numbered as the review numbers them. Post with `gh pr comment N -R OWNER/NAME --body-file F` or `fj pr comment OWNER/NAME#N --body-file F`. Write the body to a file whose name includes the PR number, and read it back before posting.
 
 ## 5. Repeat or stop
 

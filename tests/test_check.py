@@ -69,6 +69,14 @@ class GlobalSkills(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("mixed/SKILL.md" in e and "contradicts" in e for e in errors), errors)
 
+    # Bugs caught: 0, False positives: 0
+    def test_invocation_policy_must_be_a_real_boolean(self):
+        self.skill("global", "numeric", explicit=False)
+        (self.root / "global/numeric/agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: 1\n")
+        rc, errors = self.run_check()
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("numeric/agents/openai.yaml" in e for e in errors), errors)
+
     def test_names_cannot_collide_with_a_global_skill(self):
         self.skill("global", "tool")
         self.skill("skills", "tool")

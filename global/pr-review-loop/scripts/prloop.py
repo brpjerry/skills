@@ -14,6 +14,7 @@ Machine settings: ~/.config/pr-review-loop/config.toml (see config.example.toml 
 Standard library only; GitHub calls go through `gh api`, Forgejo calls use the token `fj` stored, or an env var.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -44,6 +45,7 @@ DEFAULTS = {
     "forgejo": {"hosts": {}},
     "repos": {},
 }
+UNSUBMITTED = {"PENDING", "REQUEST_REVIEW"}  # a draft review (GitHub, Forgejo) or a review request (Forgejo)
 FJ_KEYS = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "forgejo-cli/keys.json"
 
 
@@ -175,7 +177,8 @@ class Api:
         return [norm_pr(p) for p in self.list(f"repos/{self.slug}/pulls?state=open")]
 
     def reviews(self, n):
-        return [norm_review(r) for r in self.list(f"repos/{self.slug}/pulls/{n}/reviews")]
+        reviews = [norm_review(r) for r in self.list(f"repos/{self.slug}/pulls/{n}/reviews")]
+        return [r for r in reviews if r["state"] not in UNSUBMITTED]
 
     def comments(self, n):
         return [norm_comment(c) for c in self.list(f"repos/{self.slug}/issues/{n}/comments")]
@@ -190,12 +193,19 @@ class GitHub(Api):
     def _gh(self, args, body=None):
         if self.host != "github.com":
             args = ["--hostname", self.host, *args]
-        r = subprocess.run(["gh", "api", *args], input=json.dumps(body) if body is not None else None,
-                           capture_output=True, text=True, env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        try:
+            r = subprocess.run(["gh", "api", *args], input=json.dumps(body) if body is not None else None,
+                               capture_output=True, text=True, timeout=120,
+                               env={**os.environ, "GH_PROMPT_DISABLED": "1"})
+        except subprocess.TimeoutExpired:
+            raise Fail(f"gh api {' '.join(args)}: timed out")
         if r.returncode:
             err = "\n".join(l for l in r.stderr.splitlines() if not l.startswith(("hint:", "  "))).strip()
             raise Fail(f"gh api {' '.join(args)}: {err or r.stdout.strip()}")
-        return json.loads(r.stdout) if r.stdout.strip() else None
+        try:
+            return json.loads(r.stdout) if r.stdout.strip() else None
+        except json.JSONDecodeError:
+            raise Fail(f"gh api {' '.join(args)}: response wasn't JSON")
 
     def get(self, path):
         return self._gh([path])
@@ -214,9 +224,9 @@ class GitHub(Api):
         if delete_branch and pr["same_repo"]:
             try:
                 self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
-            except Fail as e:
+            except Fail as e:  # the merge happened; a leftover branch is only worth a warning
                 if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
-                    raise
+                    print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
 
 
 class Forgejo(Api):
@@ -225,7 +235,7 @@ class Forgejo(Api):
     def __init__(self, slug, host, cfg):
         super().__init__(slug, host, cfg)
         hc = cfg["forgejo"]["hosts"].get(host, {})
-        self.base = hc.get("api") or f"https://{host.split(':')[0]}/api/v1"
+        self.base = (hc.get("api") or f"https://{host.split(':')[0]}/api/v1").rstrip("/")
         self.token = os.environ.get(hc.get("token_env", ""), "") if hc.get("token_env") else ""
         if not self.token:
             self.token = fj_keys().get("hosts", {}).get(host, {}).get("token", "")
@@ -244,7 +254,12 @@ class Forgejo(Api):
             raise Fail(f"{method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}")
         except urllib.error.URLError as e:
             raise Fail(f"{method} {path}: {e.reason}")
-        return json.loads(data) if data.strip() else None
+        except (OSError, http.client.HTTPException) as e:  # read timeouts, resets, truncated responses
+            raise Fail(f"{method} {path}: {e or type(e).__name__}")
+        try:
+            return json.loads(data) if data.strip() else None
+        except json.JSONDecodeError:
+            raise Fail(f"{method} {path}: response wasn't JSON")
 
     def get(self, path):
         return self._call("GET", path)
@@ -276,7 +291,8 @@ def norm_pr(p):
         "state": p.get("state"), "merged": bool(p.get("merged")), "draft": bool(p.get("draft")),
         "mergeable": p.get("mergeable"), "head_sha": p["head"]["sha"], "head_ref": p["head"]["ref"],
         "base_ref": p["base"]["ref"],
-        "same_repo": head_repo.get("full_name", "") == base_repo.get("full_name", "") or not head_repo,
+        # A deleted fork has head.repo = null: treat it as foreign, never as this repo's branch.
+        "same_repo": bool(head_repo.get("full_name")) and head_repo.get("full_name") == base_repo.get("full_name"),
     }
 
 
@@ -300,11 +316,14 @@ def when(ts):
         return datetime.min.replace(tzinfo=timezone.utc)
 
 
+def is_reviewer(review, rcfg):
+    pat = rcfg.get("match")
+    return not pat or bool(re.search(pat, review["body"]))
+
+
 def reviewer_reviews(reviews, rcfg):
     """The reviews that count as the automatic reviewer's, oldest first."""
-    pat = rcfg.get("match")
-    picked = [r for r in reviews if not pat or re.search(pat, r["body"])]
-    return sorted(picked, key=lambda r: when(r["at"]))
+    return sorted((r for r in reviews if is_reviewer(r, rcfg)), key=lambda r: when(r["at"]))
 
 
 def reviewed_sha(review, rcfg):
@@ -328,11 +347,12 @@ def is_feedback(comment, rcfg):
 def gate(pr, reviews, comments, rcfg):
     revs = reviewer_reviews(reviews, rcfg)
     head_reviews = [r for r in revs if covers(r, pr["head_sha"], rcfg)]
+    head_review = head_reviews[-1] if head_reviews else None
     latest = revs[-1] if revs else None
     feedback = [c for c in comments if is_feedback(c, rcfg)]
     answered = bool(latest) and any(when(c["at"]) >= when(latest["at"]) for c in feedback)
     return {
-        "head": pr["head_sha"], "reviewed": bool(head_reviews), "rounds": len(revs),
+        "head": pr["head_sha"], "reviewed": bool(head_reviews), "head_review": head_review, "rounds": len(revs),
         "latest": latest, "latest_sha": reviewed_sha(latest, rcfg) if latest else "",
         "feedback_comments": len(feedback), "latest_answered": answered,
     }
@@ -345,11 +365,13 @@ def trim(body, patterns):
 
 
 def children(pr, open_prs):
-    """Open PRs whose base is this PR's branch (the next layer of a stack)."""
+    """Open PRs whose base is this PR's branch (the next layer of a stack). A fork's branch has none."""
+    if not pr["same_repo"]:
+        return []
     return [p for p in open_prs if p["base_ref"] == pr["head_ref"] and p["number"] != pr["number"]]
 
 
-def merge_refusal(pr, g, force):
+def merge_refusal(pr, g, force, rcfg):
     if pr["merged"] or pr["state"] != "open":
         return f"#{pr['number']} is not open (state={pr['state']}, merged={pr['merged']})"
     if pr["draft"]:
@@ -358,6 +380,8 @@ def merge_refusal(pr, g, force):
         return f"#{pr['number']} has conflicts; rebase it first"
     if not force and not g["reviewed"]:
         return f"no review covers head {pr['head_sha'][:10]} yet (wait for it, or --force)"
+    if not force and rcfg.get("wants_feedback") and not g["latest_answered"]:
+        return f"the latest review has no '{rcfg.get('feedback_marker')}' reply yet (post it, or --force)"
     return None
 
 
@@ -402,7 +426,8 @@ def cmd_status(api, args):
     pr, g = load(api, args.pr)
     kids = children(pr, api.open_prs()) if pr["state"] == "open" else []
     if args.json:
-        g = {**g, "latest": {k: v for k, v in (g["latest"] or {}).items() if k != "body"} or None}
+        brief = lambda r: {k: v for k, v in (r or {}).items() if k != "body"} or None
+        g = {**g, "latest": brief(g["latest"]), "head_review": brief(g["head_review"])}
         print(json.dumps({"pr": pr, "gate": g, "stacked": [k["number"] for k in kids]}, indent=1))
     else:
         show_status(api, pr, g, kids)
@@ -424,7 +449,9 @@ def cmd_review(api, args):
         return 1
     text = "".join(print_review(api, r, args.full, args.max_chars) for r in (revs if args.all else revs[-1:]))
     if args.out:
-        Path(args.out).write_text(text)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text)
         print(f"wrote {args.out}")
     else:
         sys.stdout.write(text)
@@ -448,15 +475,14 @@ def cmd_wait(api, args):
                 print(f"#{args.pr} is {'merged' if pr['merged'] else pr['state']}")
                 return 4
             if g["reviewed"]:
-                head_revs = [r for r in reviewer_reviews(api.reviews(args.pr), rcfg) if covers(r, pr["head_sha"], rcfg)]
                 show_status(api, pr, g, [])
-                sys.stdout.write(print_review(api, head_revs[-1], args.full))
+                sys.stdout.write(print_review(api, g["head_review"], args.full))
                 return 0
-        if time.monotonic() >= deadline:
-            print(f"TIMEOUT: no review of #{args.pr} head {head} "
-                  f"after {minutes} min")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            print(f"TIMEOUT: no review of #{args.pr} head {head} after {minutes} min")
             return 3
-        time.sleep(interval)
+        time.sleep(min(interval, left))
 
 
 def cmd_watch(api, args):
@@ -473,14 +499,18 @@ def cmd_watch(api, args):
                     key = f"r{r['id']}"
                     if key not in seen:
                         sha = reviewed_sha(r, api.cfg["reviewer"])[:10]
+                        rcfg = api.cfg["reviewer"]
+                        head = is_reviewer(r, rcfg) and covers(r, pr["head_sha"], rcfg)
                         new.append((key, f"#{pr['number']} review {r['id']} by {r['author']} {r['state']} on {sha}"
-                                         f"{' (head)' if covers(r, pr['head_sha'], api.cfg['reviewer']) else ''}"))
+                                         f"{' (head)' if head else ''}"))
                 for c in api.comments(pr["number"]):
                     key = f"c{c['id']}"
                     if key not in seen:
                         text = " ".join(c["body"].split())[:120]
                         new.append((key, f"#{pr['number']} comment {c['id']} by {c['author']}: {text}"))
         except Fail as e:
+            if not args.every:  # a one-shot caller must see the failure; a long-running watch keeps going
+                raise
             print(f"warning: {e}", file=sys.stderr, flush=True)
         for key, line in new:
             seen.add(key)
@@ -494,7 +524,7 @@ def cmd_watch(api, args):
 
 def cmd_merge(api, args):
     pr, g = load(api, args.pr)
-    if why := merge_refusal(pr, g, args.force):
+    if why := merge_refusal(pr, g, args.force, api.cfg["reviewer"]):
         print(f"REFUSED: {why}")
         return 1
     method = args.method or api.repo_cfg().get("merge_method") or api.cfg["merge"]["method"]
@@ -507,14 +537,25 @@ def cmd_merge(api, args):
     if args.dry_run:
         print("would:\n  " + "\n  ".join(plan))
         return 0
-    for k in kids:  # before the merge: deleting the base branch would close them
-        api.retarget(k["number"], pr["base_ref"])
-        print(f"retargeted #{k['number']} to {pr['base_ref']}")
-    api.merge(pr, method, delete)
+    moved = []
+    try:
+        for k in kids:  # before the merge: deleting the base branch would close them
+            api.retarget(k["number"], pr["base_ref"])
+            moved.append(k)
+            print(f"retargeted #{k['number']} to {pr['base_ref']}")
+        api.merge(pr, method, delete)
+    except Fail:
+        for k in moved:  # the parent didn't merge, so its children belong on it again
+            try:
+                api.retarget(k["number"], pr["head_ref"])
+                print(f"put #{k['number']} back on {pr['head_ref']}")
+            except Fail as e:
+                print(f"warning: couldn't put #{k['number']} back on {pr['head_ref']}: {e}", file=sys.stderr)
+        raise
     print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}" + (f"; deleted {pr['head_ref']}" if delete and pr["same_repo"] else ""))
     for k in kids:
         print(f"next: rebase #{k['number']} ({k['head_ref']}) onto the new {pr['base_ref']}:\n"
-              f"  git fetch && git rebase --onto origin/{pr['base_ref']} {pr['head_sha']} {k['head_ref']}\n"
+              f"  git fetch {args.remote} && git rebase --onto {args.remote}/{pr['base_ref']} {pr['head_sha']} {k['head_ref']}\n"
               f"  then push --force-with-lease; its review loop starts over (mark it ready if it was the next in line)")
     return 0
 

@@ -52,8 +52,9 @@ branch, base, whether to open the PR ready or as a draft, and the first line for
 ## 6. Commit, PR and review
 - Commit style: {commit_style}. End commit messages with the attribution your session gives you.
 - Push, then open the PR as your dispatch says (ready or draft) and run the review loop with the
-  **pr-review-loop** skill. {If review_loop = "orchestrator": instead stop after the PR is open; review
-  texts will be given to you as files, and you don't post on the PR.}
+  **pr-review-loop** skill. {If review_loop = "orchestrator": instead stop after the PR is open (or after
+  pushing, if you can't open it; say so in the report). Review texts will be given to you as files,
+  and you don't post on the PR.}
 - PR body: the first line from your dispatch, then `## Summary`, `## Verification of reported issues`
   (if any), `## Verification` (commands, results, test counts), `## Live verification needed` (if any),
   then the attribution.

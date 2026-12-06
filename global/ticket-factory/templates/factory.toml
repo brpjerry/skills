@@ -10,8 +10,9 @@ checks = []                      # every command must pass before each push, e.g
 build_dir = ""                   # per-worktree build dir rule, e.g. "unset CARGO_TARGET_DIR; seed target/ with cp -a --reflink=auto from the checkout"
 
 # agent: each ticket agent runs the pr-review-loop itself and posts its own feedback; it never merges.
-# orchestrator: agents implement and push only; the orchestrator saves reviews to files, triages,
-#   replies and sends fixes back (use when agents can't reach the forge API).
+# orchestrator: agents implement, push and open their PR, but never read or post reviews; the
+#   orchestrator saves reviews to files, triages, replies and sends fixes back (use when agents
+#   can't read the forge API). If agents can't open PRs either, the orchestrator opens them too.
 review_loop = "agent"
 merge_method = "squash"
 

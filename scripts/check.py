@@ -58,7 +58,7 @@ def check_invocation_policy(skill_dir, fm):
     except (OSError, yaml.YAMLError):
         policy = {}
     implicit = policy.get("allow_implicit_invocation")
-    if implicit not in (True, False):
+    if not isinstance(implicit, bool):
         err(oa, "global skills must set policy.allow_implicit_invocation (false for explicit-only)")
     elif implicit is False and fm.get("disable-model-invocation") is not True:
         err(skill_dir / "SKILL.md", "explicit-only global skills must set disable-model-invocation: true")
