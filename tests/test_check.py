@@ -3,6 +3,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,7 +34,7 @@ class GlobalSkills(unittest.TestCase):
 
     def skill(self, where, name, explicit=True, openai=True, implicit=False):
         d = self.root / where / name
-        (d / "agents").mkdir(parents=True)
+        (d / "agents").mkdir(parents=True, exist_ok=True)
         flag = "disable-model-invocation: true\n" if explicit else ""
         (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Does a thing.\n{flag}---\n\n# {name}\n")
         if openai:
@@ -83,6 +85,70 @@ class GlobalSkills(unittest.TestCase):
         rc, errors = self.run_check()
         self.assertEqual(rc, 1)
         self.assertTrue(any("collides with the global skill" in e for e in errors), errors)
+
+    # Bugs caught: 0, False positives: 0
+    def test_is_auto_global_requires_valid_opt_in_and_fails_closed(self):
+        self.skill("global", "auto", explicit=False, implicit=True)
+        self.skill("global", "explicit", explicit=True, implicit=False)
+        self.skill("global", "mixed", explicit=True, implicit=True)
+        self.skill("global", "no-openai", explicit=False, openai=False)
+        self.skill("global", "bom", explicit=False, implicit=True)
+        (self.root / "global/bom/SKILL.md").write_text("\ufeff---\nname: bom\ndescription: x\n---\n")
+        self.skill("global", "list-fm", explicit=False, implicit=True)
+        (self.root / "global/list-fm/SKILL.md").write_text("---\n- a\n- b\n---\n")
+        self.skill("global", "bad-yaml", explicit=False, implicit=True)
+        (self.root / "global/bad-yaml/SKILL.md").write_text("---\nname: [unclosed\n---\n")
+
+        self.assertTrue(check.is_auto_global(self.root / "global/auto"))
+        for name in ("explicit", "mixed", "no-openai", "bom", "list-fm", "bad-yaml"):
+            self.assertFalse(check.is_auto_global(self.root / "global" / name), name)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = check.main(["--global-policy", str(self.root / "global/auto")])
+        self.assertEqual((rc, out.getvalue().strip()), (0, "auto"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_link_global_links_auto_only_and_unlinks_when_made_explicit(self):
+        self.skill("global", "auto", explicit=False, implicit=True)
+        self.skill("global", "explicit", explicit=True, implicit=False)
+        (self.root / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts/check.py", self.root / "scripts/check.py")
+
+        just_text = (ROOT / "justfile").read_text()
+        after = just_text.split("link-global:\n", 1)[1].splitlines()
+        body = []
+        for line in after:
+            if line and not line.startswith("    "):
+                break
+            body.append(line[4:] if line.startswith("    ") else line)
+        script = "\n".join(body) + "\n"
+
+        home = self.root / "home"
+        ag_skills = home / ".gemini/config/skills"
+        ag_skills.mkdir(parents=True)
+        unrelated = self.root / "elsewhere"
+        unrelated.mkdir()
+        os.symlink(unrelated, ag_skills / "explicit")
+        env = {**os.environ, "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+               "CODEX_HOME": str(home / ".codex")}
+
+        r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.readlink(ag_skills / "auto"), str(self.root / "global/auto"))
+        self.assertEqual(os.readlink(ag_skills / "explicit"), str(unrelated))
+        self.assertEqual(sorted(p.name for p in (home / ".claude/skills").iterdir()), ["auto", "explicit"])
+        self.assertEqual(sorted(p.name for p in (home / ".codex/skills").iterdir()), ["auto", "explicit"])
+
+        # Converting the auto skill to explicit-only removes its Antigravity link on the next run.
+        self.skill("global", "auto", explicit=True, implicit=False)
+        r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.root, env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.lexists(ag_skills / "auto"))
+        self.assertEqual(os.readlink(ag_skills / "explicit"), str(unrelated))
+        self.assertIn("unlinked", r.stdout)
 
 
 if __name__ == "__main__":

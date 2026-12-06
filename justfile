@@ -107,17 +107,13 @@ link-global:
     for src in "$PWD"/global/*/; do
         src=${src%/}; name=${src##*/}
         dirs=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills" "${CODEX_HOME:-$HOME/.codex}/skills")
-        policy=$(python3 - "$src/SKILL.md" <<'PY'
-    import re, sys, yaml
-    with open(sys.argv[1]) as f:
-        text = f.read()
-    m = re.match(r"\A---\n(.*?)^---[ \t]*$", text, re.S | re.M)
-    fm = yaml.safe_load(m.group(1)) if m else {}
-    print("explicit" if isinstance(fm, dict) and fm.get("disable-model-invocation") else "auto")
-    PY
-        )
+        ag_dest="$HOME/.gemini/config/skills/$name"
+        policy=$(python3 scripts/check.py --global-policy "$src")
         if [[ $policy == auto ]]; then
             dirs+=("$HOME/.gemini/config/skills")
+        elif [[ -L $ag_dest && $(readlink "$ag_dest") == "$src" ]]; then
+            rm "$ag_dest"
+            echo "unlinked $ag_dest (explicit-only)"
         else
             echo "skipped Antigravity for $name: explicit-only"
         fi

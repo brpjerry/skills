@@ -15,13 +15,16 @@ parent up to the repo root. A session started at the repo root sees only the
 shared skills.
 
 **Global skills** in `global/` are the exception: they're meant for other
-codebases. `just link-global` symlinks each one into `~/.claude/skills` and
-`~/.codex/skills`, and symlinks the *auto* ones into `~/.gemini/config/skills`
-for Antigravity (which loads every linked skill implicitly and doesn't enforce
-`disable-model-invocation`), so sessions across all three tools can use them,
-and `git pull` here updates them. Most run only when invoked by name (`/<name>`
-in Claude Code and Antigravity, `$<name>` in Codex); the ones marked *auto* also
-load on their own when a task matches their description.
+codebases. `just link-global` symlinks every global skill into
+`~/.claude/skills` and `~/.codex/skills`, and symlinks only the *auto* ones
+into `~/.gemini/config/skills` for Antigravity (which loads every linked skill
+implicitly and doesn't enforce `disable-model-invocation`), unlinking any skill
+that later becomes explicit-only; `git pull` here updates them. Explicit-only
+global skills run only when invoked by name (`/<name>` in Claude Code,
+`$<name>` in Codex) and aren't linked into Antigravity. The ones marked *auto*
+load on their own across all three tools when a task matches their description
+(and can also be invoked explicitly with `/<name>` in Claude Code and
+Antigravity, or `$<name>` in Codex).
 
 | Global skill | What it does |
 |---|---|
@@ -81,7 +84,8 @@ just test                          # tests in tests/, stdlib only
   both sides instead: no `disable-model-invocation`, and
   `allow_implicit_invocation: true`. Keep its description specific so it
   doesn't trigger on unrelated work. `just check` enforces that the two agree,
-  and `just link-global` only links auto-invocable global skills into
-  Antigravity (`~/.gemini/config/skills`). They keep their state outside this repo (for
-  example under `~/.config` and `~/.local/state`).
+  and `just link-global` links only auto-invocable global skills into
+  Antigravity (`~/.gemini/config/skills`).
+- Global skills keep their state outside this repo (for example under
+  `~/.config` and `~/.local/state`).
 - Session output belongs in `<workspace>/work/`, which is gitignored.

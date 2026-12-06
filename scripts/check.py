@@ -45,6 +45,45 @@ def check_layout(ws):
         err(claude, "must import @AGENTS.md so Claude Code sees the same instructions as Codex")
 
 
+def read_frontmatter(md):
+    """Return (frontmatter dict, error message). Error is None on success."""
+    try:
+        text = md.read_text()
+    except OSError as e:
+        return None, str(e)
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return None, "must start with YAML frontmatter delimited by --- lines"
+    try:
+        fm = yaml.safe_load(m.group(1)) or {}
+    except yaml.YAMLError as e:
+        return None, f"invalid YAML frontmatter: {e}"
+    if not isinstance(fm, dict):
+        return None, "frontmatter must be a YAML mapping"
+    return fm, None
+
+
+def read_implicit_policy(skill_dir):
+    """Return agents/openai.yaml policy.allow_implicit_invocation, or None if unreadable/missing."""
+    oa = skill_dir / "agents" / "openai.yaml"
+    try:
+        data = yaml.safe_load(oa.read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    policy = data.get("policy")
+    return policy.get("allow_implicit_invocation") if isinstance(policy, dict) else None
+
+
+def is_auto_global(skill_dir):
+    """True only when a global skill validly opts in to implicit invocation on both sides (fails closed)."""
+    fm, error = read_frontmatter(skill_dir / "SKILL.md")
+    if error is not None or fm.get("disable-model-invocation"):
+        return False
+    return read_implicit_policy(skill_dir) is True
+
+
 def check_invocation_policy(skill_dir, fm):
     """A global skill loads in every session, so it must say how it may be invoked, the same way in both tools.
 
@@ -53,11 +92,7 @@ def check_invocation_policy(skill_dir, fm):
     opts in on both sides: no disable-model-invocation, and allow_implicit_invocation: true.
     """
     oa = skill_dir / "agents" / "openai.yaml"
-    try:
-        policy = (yaml.safe_load(oa.read_text()) or {}).get("policy") or {}
-    except (OSError, yaml.YAMLError):
-        policy = {}
-    implicit = policy.get("allow_implicit_invocation")
+    implicit = read_implicit_policy(skill_dir)
     if not isinstance(implicit, bool):
         err(oa, "global skills must set policy.allow_implicit_invocation (false for explicit-only)")
     elif implicit is False and fm.get("disable-model-invocation") is not True:
@@ -72,17 +107,9 @@ def check_skill(skill_dir, is_global=False):
     if not md.is_file():
         err(skill_dir, "missing SKILL.md")
         return None
-    m = FRONTMATTER_RE.match(md.read_text())
-    if not m:
-        err(md, "must start with YAML frontmatter delimited by --- lines")
-        return None
-    try:
-        fm = yaml.safe_load(m.group(1)) or {}
-    except yaml.YAMLError as e:
-        err(md, f"invalid YAML frontmatter: {e}")
-        return None
-    if not isinstance(fm, dict):
-        err(md, "frontmatter must be a YAML mapping")
+    fm, error = read_frontmatter(md)
+    if error is not None:
+        err(md, error)
         return None
 
     ok = True
@@ -114,7 +141,17 @@ def skill_dirs(ws):
     return sorted(p for p in skills.iterdir() if p.is_dir())
 
 
-def main():
+def main(argv=()):
+    if len(argv) == 2 and argv[0] == "--global-policy":
+        skill_dir = Path(argv[1])
+        if not skill_dir.is_dir():
+            print(f"{skill_dir}: not a directory", file=sys.stderr)
+            return 2
+        print("auto" if is_auto_global(skill_dir) else "explicit")
+        return 0
+    if argv:
+        print("usage: check.py [--global-policy <skill-dir>]", file=sys.stderr)
+        return 2
     workspaces = [ROOT] + sorted(
         d for d in ROOT.iterdir()
         if d.is_dir() and not d.is_symlink() and not d.name.startswith(".") and d != GLOBAL and is_workspace(d)
@@ -150,4 +187,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
