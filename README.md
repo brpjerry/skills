@@ -1,25 +1,30 @@
 # skills
 
-Specialized skill sets for Claude Code and Codex. Each top-level directory is a
-**workspace**: start a session inside it and you get that workspace's skills,
-plus the shared skills at the repo root. These skills are meant to be used from
-their workspace, not from other codebases.
+Specialized skill sets for Claude Code, Codex, and Antigravity. Each top-level
+directory is a **workspace**: start a session inside it and you get that
+workspace's skills, plus the shared skills at the repo root. These skills are
+meant to be used from their workspace, not from other codebases.
 
 ```sh
 cd <workspace>
-claude    # or: codex
+claude    # or: codex, agy
 ```
 
-Both tools load skills from the directory they start in and from every parent
-up to the repo root. A session started at the repo root sees only the shared
-skills.
+All three tools load skills from the directory they start in and from every
+parent up to the repo root. A session started at the repo root sees only the
+shared skills.
 
 **Global skills** in `global/` are the exception: they're meant for other
-codebases. `just link-global` symlinks each one into `~/.claude/skills` and
-`~/.codex/skills`, so every Claude Code and Codex session can use them, and
-`git pull` here updates them. Most run only when invoked by name
-(`/<name>` in Claude Code, `$<name>` in Codex); the ones marked *auto* also
-load on their own when a task matches their description.
+codebases. `just link-global` symlinks every global skill into
+`~/.claude/skills` and `~/.codex/skills`, and symlinks only the *auto* ones
+into `~/.gemini/config/skills` for Antigravity (which loads every linked skill
+implicitly and doesn't enforce `disable-model-invocation`), unlinking any skill
+that later becomes explicit-only; `git pull` here updates them. Explicit-only
+global skills run only when invoked by name (`/<name>` in Claude Code,
+`$<name>` in Codex) and aren't linked into Antigravity. The ones marked *auto*
+load on their own across all three tools when a task matches their description
+(and can also be invoked explicitly with `/<name>` in Claude Code and
+Antigravity, or `$<name>` in Codex).
 
 | Global skill | What it does |
 |---|---|
@@ -31,12 +36,12 @@ load on their own when a task matches their description.
 
 ```
 .
-├── global/<name>/SKILL.md       # global skills, linked into ~/.claude/skills and ~/.codex/skills
+├── global/<name>/SKILL.md       # global skills, linked into ~/.claude/skills, ~/.codex/skills, and (for auto) ~/.gemini/config/skills
 ├── skills/                      # shared skills, loaded in every workspace
 ├── .claude/skills -> ../skills
 ├── .agents/skills -> ../skills
 ├── <workspace>/
-│   ├── AGENTS.md                # workspace instructions (read by Codex)
+│   ├── AGENTS.md                # workspace instructions (read by Codex and Antigravity)
 │   ├── CLAUDE.md                # @AGENTS.md (read by Claude Code)
 │   ├── skills/<name>/SKILL.md
 │   ├── .claude/skills -> ../skills
@@ -46,8 +51,8 @@ load on their own when a task matches their description.
 ```
 
 Each skill exists once, in a plain `skills/` folder. Claude Code reads
-`.claude/skills` and Codex reads `.agents/skills`, and both are symlinks to
-that folder.
+`.claude/skills`, while Codex and Antigravity read `.agents/skills`; both are
+symlinks to that folder.
 
 ## Working on the repo
 
@@ -78,6 +83,9 @@ just test                          # tests in tests/, stdlib only
   skill that should load on its own (and be callable by subagents) opts in on
   both sides instead: no `disable-model-invocation`, and
   `allow_implicit_invocation: true`. Keep its description specific so it
-  doesn't trigger on unrelated work. `just check` enforces that the two agree. They keep their state outside this repo (for
-  example under `~/.config` and `~/.local/state`).
+  doesn't trigger on unrelated work. `just check` enforces that the two agree,
+  and `just link-global` links only auto-invocable global skills into
+  Antigravity (`~/.gemini/config/skills`).
+- Global skills keep their state outside this repo (for example under
+  `~/.config` and `~/.local/state`).
 - Session output belongs in `<workspace>/work/`, which is gitignored.
