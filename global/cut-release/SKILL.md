@@ -38,12 +38,12 @@ Inspect `.github/workflows/release.yml` before editing anything:
 Review `git log <prev-tag>..origin/<default> --oneline` to confirm the bump and draft accurate, concise release notes.
 
 When files must change (new version, required release notes, or packaging fixes):
-1. Branch `release/<tag>` off `origin/<default>` (never push directly to `main` on GitHub).
+1. Branch `release/<tag>` off `origin/<default>` (never push directly to `<default>` on GitHub).
 2. Update every version file declared in `release.yml` (`manifest-path`, non-templated `pkgbuild-path`, and all `extra-version-files`), plus lockfiles (`Cargo.lock`, `package-lock.json`, etc.) when CI uses `--locked` / `npm ci`.
-   - For Arch-only rebuild tags `vX.Y.Z-N` with `allow-pkgrel-override: true`, leave static `PKGBUILD` at `pkgrel=1` (`arch-build` stamps `pkgrel=N`).
+   - For Arch-only rebuild tags `vX.Y.Z-N`: if `allow-pkgrel-override: true`, leave static `PKGBUILD` at `pkgrel=1` (`arch-build` stamps `pkgrel=N`); if `allow-pkgrel-override: false` (and `reject-arch-only` is not `true`), bump `pkgrel=N` in `PKGBUILD` in the PR.
 3. Write `<notes-dir>/<tag>.md` when `require-notes: true` or the repo already keeps files in `<notes-dir>/`.
 4. Validate locally before pushing:
-   - Run `preflight.py --check-sync` (and `--tag <tag> --allow-pkgrel-override true` as applicable) if a local `brpjerry/workflows` checkout is available.
+   - If a local checkout of `brpjerry/workflows` is available (e.g. `../workflows`), run `python3 ../workflows/scripts/preflight.py --check-sync ...` (and `--tag <tag> --allow-pkgrel-override true` as applicable).
    - Run the repo's fast unit/lint checks and `shellcheck packaging/arch/*.sh` if packaging changed.
 5. Push, open a PR targeting `<default>`, run `pr-review-loop` (wait for `.github/workflows/ci.yml` + autoreview + feedback), squash-merge when authorized, and fast-forward local `<default>` to `origin/<default>`.
 
@@ -55,7 +55,10 @@ Whenever `skip-ci=true`, `release-preflight.yml` (`require-ci-passed: 'auto'`) v
 If the target commit was not produced by a green PR merge, wait for its default-branch `ci.yml` run to succeed before pushing the tag (or plan to dispatch with `-f run-ci=true`).
 
 ### 1.5 Tag, watch, and verify
-1. Create and push an annotated tag on the exact `origin/<default>` commit:
+1. Identify the exact target `<commit>`:
+   - After a release PR merged: its squash-merge commit (`gh pr view <n> -R OWNER/REPO --json mergeCommit -q .mergeCommit.oid`), NOT whatever `origin/<default>` happens to point to later (in case a maintainer service pushed in between).
+   - If no PR was needed (e.g. a no-diff Arch rebuild): the exact commit reviewed in 1.3.
+2. Create and push an annotated tag on `<commit>`:
    ```sh
    git tag -a <tag> <commit> -m "<tag>"
    git push origin <tag>
@@ -64,10 +67,10 @@ If the target commit was not produced by a green PR merge, wait for its default-
    ```sh
    gh workflow run release.yml -R OWNER/REPO --ref <tag> -f tag=<tag> [-f run-ci=true]
    ```
-2. Watch `release.yml` to completion (`gh run list -R OWNER/REPO --workflow release.yml --limit 5`, then `gh run watch <run-id> -R OWNER/REPO --exit-status`). Never use `gh event listen`.
-3. Verify the release with `gh release view <tag> -R OWNER/REPO --json url,tagName,isDraft,isPrerelease,isLatest,assets`:
-   - Confirm `isDraft` matches `draft-only` (`true` only when `draft-only: true`), `isPrerelease` matches the tag, and `isLatest` is `false` for Arch-only rebuilds.
-   - Confirm all expected artifacts plus unified `SHA256SUMS` are present and no stray `*-debug-*.pkg.tar.zst` was uploaded.
+3. Watch `release.yml` for this exact tag to completion: list with `gh run list -R OWNER/REPO --workflow release.yml --branch <tag> --limit 5 --json databaseId,headSha,status,conclusion` (re-listing until the run for `<tag>` / `<commit>` appears), then run `gh run watch <run-id> -R OWNER/REPO --exit-status`. Never use `gh event listen`.
+4. Verify the release metadata and latest flag:
+   - Run `gh release view <tag> -R OWNER/REPO --json url,tagName,isDraft,isPrerelease,assets` and confirm `isDraft` matches `draft-only` (`true` only when `draft-only: true`), `isPrerelease` matches the tag, all expected artifacts plus unified `SHA256SUMS` are present, and no stray `*-debug-*.pkg.tar.zst` was uploaded.
+   - Check `gh release list -R OWNER/REPO --limit 10 --json tagName,isLatest` (`isLatest` is available on `list`, not `view`) and confirm `isLatest` is `false` for Arch-only rebuilds and prereleases.
    - If `draft-only: true`, link the verified draft URL and tell the owner it is ready for manual publication.
 
 ---
@@ -96,17 +99,27 @@ n5pro-arch-build --snapshot-only
 (If `n5pro-arch-tools-git` is not installed locally, run the equivalent scripts from a local `n5pro-packages/arch-ci/tools/` checkout. Run a full local `n5pro-arch-build` when packaging recipes changed and Podman is available.)
 
 ### 2.4 PR → CI → Squash-merge → Verify publish
-1. Branch off `origin/<default>`, commit, push, and open a PR (`fj pr create -H forge.internal -r OWNER/REPO --base <default> --head <branch> "<title>" --body-file <file>`). Run `pr-review-loop` if the repo is autoreviewed.
-2. Verify PR CI succeeds via `fj actions tasks -H forge.internal -r OWNER/REPO` (avoid `fj pr status`).
-3. **Squash-merge** (`fj pr merge -H forge.internal OWNER/REPO#<id> --method squash --delete`, or `fj pr merge <id> --method squash --delete` inside the checkout). All Forgejo repos are squash-merge-only so first-parent `vcs` commit counts stay strictly monotonic.
-4. Watch the post-merge default-branch `push` workflow (`plan` → `build` → `publish`) through `success` via `fj actions tasks -H forge.internal -r OWNER/REPO`.
+Derive `<host>` from the Forgejo remote URL (e.g. `forge.internal`).
+
+1. Branch off `origin/<default>`, commit, push, and open a PR (`fj pr create -H <host> -r OWNER/REPO --base <default> --head <branch> "<title>" --body-file <file>`). Run `pr-review-loop` if the repo is autoreviewed.
+2. Verify PR CI succeeds via `fj actions tasks -H <host> -r OWNER/REPO` (avoid `fj pr status`).
+3. **Squash-merge:**
+   - If the repo is autoreviewed, merge through `pr-review-loop` (`prloop.py merge <id> --method squash`) so the reviewed-head gate, feedback check, and stacked-PR retargeting are enforced.
+   - Only on Forgejo repos without an automatic reviewer, merge directly with `fj pr merge -H <host> OWNER/REPO#<id> --method squash --delete` (or `fj pr merge <id> --method squash --delete` inside the checkout).
+   - Always squash-merge so first-parent `vcs` commit counts stay strictly monotonic.
+4. Watch the post-merge default-branch `push` workflow (`plan` → `build` → `publish`) through `success` via `fj actions tasks -H <host> -r OWNER/REPO`.
 5. `arch-ci` automatically verifies every upload anonymously with `gpgv` and SHA-256. If an upload or verification is ever interrupted, never delete or overwrite registry entries — verify or resume from the retained `.pkg.tar.zst` under `${XDG_STATE_HOME:-~/.local/state}/n5pro-arch-builds/` using `n5pro-arch-publish --verify-only <pkg>`.
-6. Fast-forward local `<default>` (`git pull --ff-only`).
+6. Switch back to `<default>`, fast-forward it, and remove the merged local branch:
+   ```sh
+   git checkout <default>
+   git pull --ff-only origin <default>
+   git branch -D <branch>
+   ```
 
 ---
 
 ## 3. Rules and reporting
 
-- Never push directly to `main` on GitHub. Never delete, re-tag, or force-push an already-published release tag.
+- Never push directly to `<default>` on GitHub. Never delete, re-tag, or force-push a pushed release tag: if a release workflow fails on a transient error before publishing, re-dispatch `release.yml` for that tag; if a code or packaging fix is needed, land the fix via PR and cut the next patch or `-N` rebuild tag.
 - Never claim CI, tagging, or publication succeeded without observing the completed workflow run and published release/artifact.
 - End every release with a concise summary: forge and repository, tag or resolved Arch package version, commit SHA, release URL or Forgejo Actions run number, published assets/packages, whether CI ran in full or via the prior-CI gate, and any remaining manual step (such as publishing a `draft-only` draft).
