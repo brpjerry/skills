@@ -1,0 +1,5 @@
+interface:
+  short_description: "Cut, tag, publish, and verify a release on GitHub or Forgejo"
+
+policy:
+  allow_implicit_invocation: true
