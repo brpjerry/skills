@@ -7,3 +7,6 @@ work/
 reports/
 
 __pycache__/
+
+# Local working notes and TODOs
+/artifacts/
