@@ -67,6 +67,9 @@ just check
 just test                          # tests in tests/, stdlib only
 ```
 
+GitHub Actions runs `just check` and `just test`'s commands on every pull
+request and on pushes to `main` (`.github/workflows/check.yml`).
+
 ## Conventions
 
 - `SKILL.md` frontmatter needs `name` (lowercase-hyphenated, at most 64

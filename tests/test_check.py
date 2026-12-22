@@ -79,6 +79,16 @@ class GlobalSkills(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("numeric/agents/openai.yaml" in e for e in errors), errors)
 
+    # Bugs caught: 0, False positives: 0
+    def test_invalid_frontmatter_fails_the_check_and_names_the_file(self):
+        self.skill("global", "tool")
+        md = self.root / "global/tool/SKILL.md"
+        for text in ("# tool\n", "---\nname: [unclosed\n---\n", "---\nname: other\ndescription: Does a thing.\n---\n"):
+            md.write_text(text)
+            rc, errors = self.run_check()
+            self.assertEqual(rc, 1, text)
+            self.assertTrue(any("global/tool/SKILL.md" in e for e in errors), errors)
+
     def test_names_cannot_collide_with_a_global_skill(self):
         self.skill("global", "tool")
         self.skill("skills", "tool")
