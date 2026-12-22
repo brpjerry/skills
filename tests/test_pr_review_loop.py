@@ -5,10 +5,12 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
 import unittest.mock
+import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -73,7 +75,14 @@ class FakeApi(p.Api):
     def merge(self, pr, method, delete_branch):
         self.calls.append(("merge", pr["number"], pr["head_sha"], method, delete_branch))
         if getattr(self, "merge_error", None):
-            raise p.Fail(self.merge_error)
+            if self.merged_anyway:
+                self.prs[pr["number"]] = {**pr, "state": "closed", "merged": True}
+            raise self.merge_error
+
+    merged_anyway = False
+
+    def delete_branch(self, pr):
+        self.calls.append(("delete", pr["head_ref"]))
 
 
 class FakeGitHub(p.GitHub):
@@ -272,11 +281,41 @@ class Merge(unittest.TestCase):
     def test_a_failed_merge_puts_retargeted_children_back(self):
         child = pr(8, head="c" * 40, head_ref="feat/b", base_ref="feat/a", draft=True)
         api = FakeApi([pr(), child], reviews=self.reviewed(), comments=self.answered())
-        api.merge_error = "Head branch was modified"
+        api.merge_error = p.Fail("Head branch was modified", http=409)
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(p.Fail):
             p.cmd_merge(api, argparse.Namespace(**self.args()))
         self.assertEqual(api.calls, [("retarget", 8, "main"), ("merge", 7, HEAD, "squash", True),
                                      ("retarget", 8, "feat/a")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_merge_call_that_timed_out_but_succeeded_counts_as_merged(self):
+        child = pr(8, head="c" * 40, head_ref="feat/b", base_ref="feat/a", draft=True)
+        api = FakeApi([pr(), child], reviews=self.reviewed(), comments=self.answered())
+        api.merge_error, api.merged_anyway = p.Fail("timed out"), True
+        rc, out = run(p.cmd_merge, api, **self.args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.calls, [("retarget", 8, "main"), ("merge", 7, HEAD, "squash", True), ("delete", "feat/a")])
+        self.assertIn("merged #7", out)
+        self.assertIn(f"git rebase --onto origin/main {HEAD} feat/b", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_merge_still_running_after_a_timeout_is_looked_at_again(self):
+        api = FakeApi([pr()], reviews=self.reviewed(), comments=self.answered())
+        api.merge_error, looks = p.Fail("timed out"), iter([pr(), pr(), pr(), pr(state="closed", merged=True)])
+        api.pr = lambda n: next(looks)  # the first look is the gate's own
+        with unittest.mock.patch.object(p.time, "sleep"):
+            self.assertEqual(run(p.cmd_merge, api, **self.args())[0], 0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_children_stay_on_the_base_when_nobody_knows_whether_the_parent_merged(self):
+        child = pr(8, head="c" * 40, head_ref="feat/b", base_ref="feat/a", draft=True)
+        api = FakeApi([pr(), child], reviews=self.reviewed(), comments=self.answered())
+        api.merge_error, down = p.Fail("timed out"), p.Fail("no route to host")
+        with unittest.mock.patch.object(api, "pr", side_effect=[pr(), *[down] * 9]), \
+                unittest.mock.patch.object(p.time, "sleep"), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(p.Fail, "can't tell whether #7 merged.*left on main: #8"):
+            run(p.cmd_merge, api, **self.args())
+        self.assertEqual(api.calls, [("retarget", 8, "main"), ("merge", 7, HEAD, "squash", True)])
 
     # Bugs caught: 0, False positives: 0
     def test_a_fork_pr_has_no_stacked_children(self):
@@ -532,6 +571,47 @@ class Normalize(unittest.TestCase):
         self.assertEqual([r["id"] for r in p.Api.reviews(api, 7)], [3])
 
 
+class Errors(unittest.TestCase):
+    """Both clients say which errors waiting can't fix, from what `gh` prints and what Forgejo answers."""
+
+    def gh(self, stderr, returncode=1):
+        done = subprocess.CompletedProcess([], returncode, stdout="", stderr=stderr)
+        api = p.GitHub("owner/repo", "github.com", p.DEFAULTS)
+        with unittest.mock.patch.object(p.subprocess, "run", return_value=done), self.assertRaises(p.Fail) as caught:
+            api.pr(7)
+        return caught.exception
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_errors(self):
+        for stderr, code, http, permanent in (
+                ("gh: Not Found (HTTP 404)", 1, 404, True),
+                ("gh: Bad credentials (HTTP 401)\nTry authenticating with:  gh auth login", 1, 401, True),
+                ("To get started with GitHub CLI, please run:  gh auth login", 4, None, True),
+                ("gh: API rate limit exceeded for user ID 1. (HTTP 403)", 1, 403, False),
+                ("gh: Server Error (HTTP 502)", 1, 502, False),
+                ("error connecting to api.github.com", 1, None, False)):
+            e = self.gh(stderr, code)
+            self.assertEqual((e.http, e.permanent), (http, permanent), stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_forgejo_errors(self):
+        api = p.Forgejo("owner/repo", "forge.test", p.DEFAULTS)
+        api.token = "t"
+        answer = lambda code: urllib.error.HTTPError("https://forge.test", code, "", {}, io.BytesIO(b"{}"))
+        for error, http, permanent in ((answer(404), 404, True), (answer(401), 401, True), (answer(500), 500, False),
+                                       (urllib.error.URLError("refused"), None, False), (TimeoutError(), None, False)):
+            if http:
+                self.addCleanup(error.close)
+            with unittest.mock.patch.object(p.urllib.request, "urlopen", side_effect=error), \
+                    self.assertRaises(p.Fail) as caught:
+                api.pr(7)
+            self.assertEqual((caught.exception.http, caught.exception.permanent), (http, permanent), error)
+        api.token = ""
+        with self.assertRaises(p.Fail) as caught:
+            api.pr(7)
+        self.assertTrue(caught.exception.permanent)
+
+
 class Commands(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_wait_returns_the_review_of_the_head_or_reports_a_closed_pr(self):
@@ -549,6 +629,22 @@ class Commands(unittest.TestCase):
         rc, out = run(p.cmd_wait, api, pr=7, timeout=0, interval=1, full=False)
         self.assertEqual(rc, 3)
         self.assertIn("TIMEOUT", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_wait_stops_at_once_on_an_error_that_waiting_cannot_fix(self):
+        for error in (p.Fail("Not Found", http=404), p.Fail("Bad credentials", http=401), p.Fail("no token", permanent=True)):
+            api = FakeApi([pr()])
+            with unittest.mock.patch.object(api, "pr", side_effect=error) as looked, self.assertRaises(p.Fail):
+                run(p.cmd_wait, api, pr=7, timeout=60, interval=1, full=False)
+            self.assertEqual(looked.call_count, 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_wait_outlives_a_transient_error(self):
+        api = FakeApi([pr()], reviews={7: [review(1, HEAD, "2026-11-28T21:00:00Z")]})
+        errors = [p.Fail("HTTP 502", http=502), p.Fail("rate limited", http=403), p.Fail("timed out"), pr()]
+        with unittest.mock.patch.object(api, "pr", side_effect=errors), unittest.mock.patch.object(p.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run(p.cmd_wait, api, pr=7, timeout=60, interval=1, full=False)[0], 0)
 
     # Bugs caught: 0, False positives: 0
     def test_review_out_creates_missing_directories(self):

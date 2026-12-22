@@ -3,6 +3,7 @@ and the checkout logic runs against throwaway git repos."""
 import argparse
 import contextlib
 import datetime as dt
+import fcntl
 import importlib.util
 import io
 import os
@@ -545,6 +546,31 @@ class Network(unittest.TestCase):
         m.unreachable = lambda *a, **kw: []
         self.assertEqual(m.cmd_run(args), 0)
         self.assertEqual(sorted(repo.state()["reports"]), days)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_run_that_never_got_the_lock_is_recorded_and_reported_as_failed(self):
+        cfg, repo = self.report_setup()
+        self.addCleanup(setattr, m, "LOCK_WAIT_MINUTES", m.LOCK_WAIT_MINUTES)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        m.LOCK_WAIT_MINUTES = -1  # out of time at the first look
+        m.unreachable = lambda *a, **kw: []
+        args = argparse.Namespace(slug="example.org_me_proj", task="scan", dry_run=True, force=False, date=None)
+        with open(repo.dir / "lock", "w") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with self.assertRaises(m.Failure):
+                m.cmd_run(args)
+            self.assertEqual(repo.runs(), [])  # a dry run records nothing
+            args.dry_run = False
+            with self.assertRaises(m.Failure):
+                m.cmd_run(args)
+        [run] = repo.runs()
+        self.assertEqual((run["task"], run["status"]), ("scan", "failed"))
+        self.assertIn("lock", run["note"])
+        args.task, args.date = "report", run["date"]
+        self.assertEqual(m.cmd_run(args), 0)
+        report = next((self.dir / "reports").rglob("*.md")).read_text()
+        self.assertIn("1 runs failed", report)
+        self.assertIn("another run held the lock", report)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
     def test_units_restart_offline_runs(self):

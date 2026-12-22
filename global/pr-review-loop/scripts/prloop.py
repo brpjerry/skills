@@ -66,13 +66,21 @@ query($owner: String!, $name: String!, $sha: GitObjectID!, $endCursor: String) {
     }
   } } } }
 }"""
+# Seconds before each look at a PR whose merge call got no clear answer: the forge may still be working on it.
+MERGE_RECHECKS = (0, 5, 10, 15)
 FJ_KEYS = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "forgejo-cli/keys.json"
 
 
 class Fail(Exception):
-    def __init__(self, msg, code=2):
+    """An error for the user. http is the status the forge answered with, None if there was no answer.
+
+    permanent: trying again can't help (nothing there, login refused, no token).
+    """
+
+    def __init__(self, msg, code=2, http=None, permanent=False):
         super().__init__(msg)
-        self.code = code
+        self.code, self.http = code, http
+        self.permanent = permanent or http in (401, 404)
 
 
 # ---------------------------------------------------------------- config and repo detection
@@ -190,6 +198,10 @@ class Api:
     def merge(self, pr, method, delete_branch):
         raise NotImplementedError
 
+    def delete_branch(self, pr):
+        """Delete a merged PR's branch; one that is already gone is fine, any other problem is only a warning."""
+        raise NotImplementedError
+
     def pr(self, n):
         return norm_pr(self.get(f"repos/{self.slug}/pulls/{n}"))
 
@@ -229,7 +241,9 @@ class GitHub(Api):
             raise Fail(f"gh api {' '.join(args)}: timed out")
         if r.returncode:
             err = "\n".join(l for l in r.stderr.splitlines() if not l.startswith(("hint:", "  "))).strip()
-            raise Fail(f"gh api {' '.join(args)}: {err or r.stdout.strip()}")
+            status = re.search(r"\(HTTP (\d{3})\)", err)
+            raise Fail(f"gh api {' '.join(args)}: {err or r.stdout.strip()}", http=int(status[1]) if status else None,
+                       permanent=r.returncode == 4)  # gh's exit code for "not logged in"
         try:
             return json.loads(r.stdout) if r.stdout.strip() else None
         except json.JSONDecodeError:
@@ -297,11 +311,14 @@ class GitHub(Api):
         self.send("PUT", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"merge_method": method, "sha": pr["head_sha"]})
         if delete_branch and pr["same_repo"]:
-            try:
-                self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
-            except Fail as e:  # the merge happened; a leftover branch is only worth a warning
-                if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
-                    print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
+            self.delete_branch(pr)
+
+    def delete_branch(self, pr):
+        try:
+            self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
+        except Fail as e:  # the merge happened; a leftover branch is only worth a warning
+            if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
+                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
 
 
 class Forgejo(Api):
@@ -317,7 +334,7 @@ class Forgejo(Api):
 
     def _call(self, method, path, body=None):
         if not self.token:
-            raise Fail(f"no API token for {self.host}: run `fj auth login` or set token_env in the config")
+            raise Fail(f"no API token for {self.host}: run `fj auth login` or set token_env in the config", permanent=True)
         req = urllib.request.Request(f"{self.base}/{path}", method=method,
                                      data=json.dumps(body).encode() if body is not None else None,
                                      headers={"Authorization": f"token {self.token}", "Accept": "application/json",
@@ -326,7 +343,7 @@ class Forgejo(Api):
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
         except urllib.error.HTTPError as e:
-            raise Fail(f"{method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}")
+            raise Fail(f"{method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}", http=e.code)
         except urllib.error.URLError as e:
             raise Fail(f"{method} {path}: {e.reason}")
         except (OSError, http.client.HTTPException) as e:  # read timeouts, resets, truncated responses
@@ -372,6 +389,13 @@ class Forgejo(Api):
         self.send("POST", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"Do": method, "head_commit_id": pr["head_sha"],
                    "delete_branch_after_merge": bool(delete_branch and pr["same_repo"])})
+
+    def delete_branch(self, pr):
+        try:
+            self.send("DELETE", f"repos/{self.slug}/branches/{urllib.parse.quote(pr['head_ref'])}")
+        except Fail as e:
+            if e.http != 404:  # the merge call may have deleted it before it failed
+                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
 
 
 def norm_pr(p):
@@ -652,7 +676,10 @@ def cmd_wait(api, args):
     while True:
         try:
             pr, g = load(api, args.pr)
-        except Fail as e:  # a transient API error shouldn't end a long wait
+        except Fail as e:
+            if e.permanent:
+                raise
+            # A transient API error shouldn't end a long wait.
             print(f"warning: {e}", file=sys.stderr)
         else:
             head = pr["head_sha"][:10]
@@ -707,6 +734,35 @@ def cmd_watch(api, args):
         time.sleep(args.every)
 
 
+def went_through(api, pr, error):
+    """Whether a merge call that failed merged the PR after all; None if the forge won't say.
+
+    A 4xx is an answer, so one look is enough (someone else may have merged it). After a timeout or a server error the
+    merge may still be running, so look again for a while.
+    """
+    refused = error.http is not None and error.http < 500
+    merged = False if refused else None
+    for pause in MERGE_RECHECKS[:1] if refused else MERGE_RECHECKS:
+        time.sleep(pause)
+        try:
+            merged = api.pr(pr["number"])["merged"]
+        except Fail as e:
+            print(f"warning: {e}", file=sys.stderr)
+        if merged:
+            break
+    return merged
+
+
+def put_back(api, pr, moved):
+    """The parent didn't merge, so its stacked PRs belong on its branch again."""
+    for k in moved:
+        try:
+            api.retarget(k["number"], pr["head_ref"])
+            print(f"put #{k['number']} back on {pr['head_ref']}")
+        except Fail as e:
+            print(f"warning: couldn't put #{k['number']} back on {pr['head_ref']}: {e}", file=sys.stderr)
+
+
 def cmd_merge(api, args):
     pr, g = load(api, args.pr)
     if why := merge_refusal(pr, g, args.force, api.cfg["reviewer"]):
@@ -738,15 +794,22 @@ def cmd_merge(api, args):
             api.retarget(k["number"], pr["base_ref"])
             moved.append(k)
             print(f"retargeted #{k['number']} to {pr['base_ref']}")
-        api.merge(pr, method, delete)
     except Fail:
-        for k in moved:  # the parent didn't merge, so its children belong on it again
-            try:
-                api.retarget(k["number"], pr["head_ref"])
-                print(f"put #{k['number']} back on {pr['head_ref']}")
-            except Fail as e:
-                print(f"warning: couldn't put #{k['number']} back on {pr['head_ref']}: {e}", file=sys.stderr)
+        put_back(api, pr, moved)
         raise
+    try:
+        api.merge(pr, method, delete)
+    except Fail as error:
+        merged = went_through(api, pr, error)
+        if merged is None:  # the base is safe either way; back on a merged branch they would be closed with it
+            left = f"; left on {pr['base_ref']}: " + ", ".join(f"#{k['number']}" for k in moved) if moved else ""
+            raise Fail(f"{error}\ncan't tell whether #{pr['number']} merged, look at it before trying again{left}")
+        if not merged:
+            put_back(api, pr, moved)
+            raise
+        print(f"NOTICE: the merge call failed, but #{pr['number']} is merged: {error}")
+        if delete and pr["same_repo"]:
+            api.delete_branch(pr)
     print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}" + (f"; deleted {pr['head_ref']}" if delete and pr["same_repo"] else ""))
     for k in kids:
         print(f"next: rebase #{k['number']} ({k['head_ref']}) onto the new {pr['base_ref']}:\n"
