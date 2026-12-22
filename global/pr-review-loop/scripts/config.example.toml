@@ -42,3 +42,4 @@ hosts = ["github.com"]  # add GitHub Enterprise hosts here
 # Per-repo overrides, keyed by OWNER/NAME.
 # [repos."owner/name"]
 # merge_method = "merge"
+# ignore_checks = ["flaky-gui", "nightly (*)"]   # checks that never block a merge, required or not (globs work)
