@@ -11,7 +11,7 @@ The project's `CLAUDE.md` or `AGENTS.md` comes first. It holds what this skill c
 
 ## 1. Pick the device
 
-- `adb devices -l`. With more than one device, name it in every command (`adb -s <serial> …`) or set `ANDROID_SERIAL`. If none is listed, or it says `unauthorized`, ask the owner; don't restart things on the device.
+- `adb devices -l`. With more than one device, set `ANDROID_SERIAL=<serial>` for every command. `adb -s <serial>` isn't enough: Gradle's `install…`, `uninstall…` and `connected…AndroidTest` tasks don't see it and run on every connected device. If none is listed, or it says `unauthorized` or `offline`, ask the owner; don't restart things on the device.
 - Serial numbers, device addresses and pairing codes are private. Keep them out of commits, PRs, issues and docs.
 
 ## 2. Look before you install
@@ -20,7 +20,7 @@ Do this before every install, including the ones a test run makes:
 
 ```sh
 adb shell pm list packages <prefix>
-adb shell dumpsys package <id> | grep -E '(pkgF|f)lags=\['    # for each package listed
+adb shell dumpsys package <id> | grep -E '^ *(pkgF|f)lags=\['    # for each package listed
 ```
 
 An app is a debug build when its flags include `DEBUGGABLE`, whatever its id. Without that flag, treat it as the signed release. Never decide from the id, the name or the icon: a debug build can sit under the base id, and a release under one that looks like a leftover.
