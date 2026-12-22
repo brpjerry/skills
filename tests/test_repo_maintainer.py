@@ -566,6 +566,7 @@ class Network(unittest.TestCase):
         [run] = repo.runs()
         self.assertEqual((run["task"], run["status"]), ("scan", "failed"))
         self.assertIn("lock", run["note"])
+        self.assertEqual(repo.state(), {})  # the lock holder's to write, so nothing backs off
         args.task, args.date = "report", run["date"]
         self.assertEqual(m.cmd_run(args), 0)
         report = next((self.dir / "reports").rglob("*.md")).read_text()

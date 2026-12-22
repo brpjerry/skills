@@ -198,10 +198,6 @@ class Api:
     def merge(self, pr, method, delete_branch):
         raise NotImplementedError
 
-    def delete_branch(self, pr):
-        """Delete a merged PR's branch; one that is already gone is fine, any other problem is only a warning."""
-        raise NotImplementedError
-
     def pr(self, n):
         return norm_pr(self.get(f"repos/{self.slug}/pulls/{n}"))
 
@@ -311,14 +307,11 @@ class GitHub(Api):
         self.send("PUT", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"merge_method": method, "sha": pr["head_sha"]})
         if delete_branch and pr["same_repo"]:
-            self.delete_branch(pr)
-
-    def delete_branch(self, pr):
-        try:
-            self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
-        except Fail as e:  # the merge happened; a leftover branch is only worth a warning
-            if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
-                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
+            try:
+                self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
+            except Fail as e:  # the merge happened; a leftover branch is only worth a warning
+                if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
+                    print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
 
 
 class Forgejo(Api):
@@ -389,13 +382,6 @@ class Forgejo(Api):
         self.send("POST", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"Do": method, "head_commit_id": pr["head_sha"],
                    "delete_branch_after_merge": bool(delete_branch and pr["same_repo"])})
-
-    def delete_branch(self, pr):
-        try:
-            self.send("DELETE", f"repos/{self.slug}/branches/{urllib.parse.quote(pr['head_ref'])}")
-        except Fail as e:
-            if e.http != 404:  # the merge call may have deleted it before it failed
-                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
 
 
 def norm_pr(p):
@@ -741,13 +727,14 @@ def went_through(api, pr, error):
     merge may still be running, so look again for a while.
     """
     refused = error.http is not None and error.http < 500
-    merged = False if refused else None
+    merged = None
     for pause in MERGE_RECHECKS[:1] if refused else MERGE_RECHECKS:
         time.sleep(pause)
         try:
             merged = api.pr(pr["number"])["merged"]
         except Fail as e:
             print(f"warning: {e}", file=sys.stderr)
+            merged = False if refused else None  # "not merged yet" from an earlier look may be out of date
         if merged:
             break
     return merged
@@ -807,9 +794,11 @@ def cmd_merge(api, args):
         if not merged:
             put_back(api, pr, moved)
             raise
+        # The branch is left alone: someone may have pushed to it again since.
         print(f"NOTICE: the merge call failed, but #{pr['number']} is merged: {error}")
         if delete and pr["same_repo"]:
-            api.delete_branch(pr)
+            print(f"NOTICE: {pr['head_ref']} may still exist; delete it if nothing new is on it")
+            delete = False
     print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}" + (f"; deleted {pr['head_ref']}" if delete and pr["same_repo"] else ""))
     for k in kids:
         print(f"next: rebase #{k['number']} ({k['head_ref']}) onto the new {pr['base_ref']}:\n"

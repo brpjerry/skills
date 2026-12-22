@@ -81,9 +81,6 @@ class FakeApi(p.Api):
 
     merged_anyway = False
 
-    def delete_branch(self, pr):
-        self.calls.append(("delete", pr["head_ref"]))
-
 
 class FakeGitHub(p.GitHub):
     """The real GitHub client over canned `gh api` answers in GitHub's shapes."""
@@ -294,8 +291,9 @@ class Merge(unittest.TestCase):
         api.merge_error, api.merged_anyway = p.Fail("timed out"), True
         rc, out = run(p.cmd_merge, api, **self.args())
         self.assertEqual(rc, 0)
-        self.assertEqual(api.calls, [("retarget", 8, "main"), ("merge", 7, HEAD, "squash", True), ("delete", "feat/a")])
+        self.assertEqual(api.calls, [("retarget", 8, "main"), ("merge", 7, HEAD, "squash", True)])
         self.assertIn("merged #7", out)
+        self.assertNotIn("deleted feat/a", out)  # nobody knows whether the forge got that far
         self.assertIn(f"git rebase --onto origin/main {HEAD} feat/b", out)
 
     # Bugs caught: 0, False positives: 0
@@ -311,7 +309,8 @@ class Merge(unittest.TestCase):
         child = pr(8, head="c" * 40, head_ref="feat/b", base_ref="feat/a", draft=True)
         api = FakeApi([pr(), child], reviews=self.reviewed(), comments=self.answered())
         api.merge_error, down = p.Fail("timed out"), p.Fail("no route to host")
-        with unittest.mock.patch.object(api, "pr", side_effect=[pr(), *[down] * 9]), \
+        # The gate's look, one that still finds it open, then none that gets an answer.
+        with unittest.mock.patch.object(api, "pr", side_effect=[pr(), pr(), *[down] * 9]), \
                 unittest.mock.patch.object(p.time, "sleep"), contextlib.redirect_stderr(io.StringIO()), \
                 self.assertRaisesRegex(p.Fail, "can't tell whether #7 merged.*left on main: #8"):
             run(p.cmd_merge, api, **self.args())
@@ -635,7 +634,7 @@ class Commands(unittest.TestCase):
         for error in (p.Fail("Not Found", http=404), p.Fail("Bad credentials", http=401), p.Fail("no token", permanent=True)):
             api = FakeApi([pr()])
             with unittest.mock.patch.object(api, "pr", side_effect=error) as looked, self.assertRaises(p.Fail):
-                run(p.cmd_wait, api, pr=7, timeout=60, interval=1, full=False)
+                run(p.cmd_wait, api, pr=7, timeout=0, interval=1, full=False)
             self.assertEqual(looked.call_count, 1)
 
     # Bugs caught: 0, False positives: 0
