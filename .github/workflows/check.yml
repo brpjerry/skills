@@ -27,11 +27,12 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install PyYAML
+        id: install
         run: python3 -m pip install pyyaml==6.0.5
       # The same two commands as `just check`, `just test` and the pre-commit hook.
       - name: Check the layout and SKILL.md frontmatter
         run: python3 scripts/check.py
       # Runs after a failed layout check too, so one run shows every problem.
       - name: Run the unit tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python3 -m unittest discover -s tests
