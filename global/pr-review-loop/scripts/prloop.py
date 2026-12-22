@@ -208,7 +208,7 @@ class Api:
         raise NotImplementedError
 
     def required_checks(self, base):
-        """The checks a branch requires before a merge: {name, app}, where name may be a glob on Forgejo."""
+        """The checks a branch requires before a merge: {name, app}, plus glob when name is a pattern (Forgejo)."""
         raise NotImplementedError
 
     def retarget(self, n, base):
@@ -261,14 +261,16 @@ class GitHub(Api):
                 run = suite.get("workflowRun") or {}
                 app = (suite.get("app") or {}).get("databaseId")
                 key = c["name"], app, (run.get("workflow") or {}).get("name"), run.get("event")
-                # The newest run counts, so a rerun replaces the earlier result. A cancelled run says nothing about the
-                # commit, so it counts only when it's alone: two events a moment apart can start two runs, one of which
-                # is cancelled for the other.
+                # The newest run counts, so a rerun replaces the earlier result; the same workflow run for another
+                # event is a result of its own.
                 rank = c["conclusion"] != "CANCELLED", c["databaseId"]
                 if key not in runs or rank > runs[key][0]:
                     done = c["status"] == "COMPLETED"
                     runs[key] = rank, norm_check(c["name"], c["conclusion"] if done else "pending", app)
-        return out + [c for _, c in runs.values()]
+        # A cancelled run says nothing about the commit, so it counts only when the workflow has no other run of the
+        # check: a push and its pull request, or two events a moment apart, can start two and cancel one.
+        live = {key[:3] for key, (rank, _) in runs.items() if rank[0]}
+        return out + [c for key, (rank, c) in runs.items() if rank[0] or key[:3] not in live]
 
     def required_checks(self, base):
         """From classic branch protection and from rulesets; both are readable without admin rights."""
@@ -364,7 +366,7 @@ class Forgejo(Api):
         if not b.get("enable_status_check"):
             return []
         # Status checks turned on without naming any: Forgejo then wants every check to pass, and at least one.
-        return [{"name": n, "app": None} for n in b.get("status_check_contexts") or ["*"]]
+        return [{"name": n, "app": None, "glob": True} for n in b.get("status_check_contexts") or ["*"]]
 
     def merge(self, pr, method, delete_branch):
         self.send("POST", f"repos/{self.slug}/pulls/{pr['number']}/merge",
@@ -487,7 +489,8 @@ def ci_gate(checks, required, ignore=()):
     checks or required is None when the forge didn't say.
     """
     def meets(rule, check):
-        return named(rule["name"], check["name"]) and (None in (rule["app"], check["app"]) or rule["app"] == check["app"])
+        same = named(rule["name"], check["name"]) if rule.get("glob") else rule["name"] == check["name"]
+        return same and (None in (rule["app"], check["app"]) or rule["app"] == check["app"])
 
     rows = [{"name": c["name"], "state": c["state"], "required": any(meets(r, c) for r in required or [])}
             for c in checks or []]
@@ -712,8 +715,9 @@ def cmd_merge(api, args):
     ci = load_ci(api, pr)
     why = ci_refusal(pr, ci)
     clean = ci["required"] and all(c["state"] == "passed" for c in ci["checks"])
-    print(("" if clean else "NOTICE: ") + "\n".join(ci_lines(pr, ci)))
-    if why and not args.ignore_ci:
+    refused = why and not args.ignore_ci
+    print(("" if clean or refused else "NOTICE: ") + "\n".join(ci_lines(pr, ci)))
+    if refused:
         print(f"REFUSED: {why}")
         return 1
     if why:

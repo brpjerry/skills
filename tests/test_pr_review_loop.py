@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -349,6 +350,7 @@ class Ci(unittest.TestCase):
                 rc, out = run(p.cmd_merge, api, **merge_args(force=True))  # --force is about the review, not CI
                 self.assertEqual((rc, api.merged), (1, []))
                 self.assertRegex(out, rf"REFUSED: .*test \({state}\)")
+                self.assertNotIn("NOTICE", out)  # that's for a merge that goes ahead
 
     # Bugs caught: 0, False positives: 0
     def test_an_optional_check_that_failed_or_is_running_is_shown_but_does_not_block(self):
@@ -433,6 +435,9 @@ class Ci(unittest.TestCase):
                 api = FakeGitHub([("test", r) for r in results], rules=[("test", FakeGitHub.ACTIONS)])
                 self.assertEqual([c["state"] for c in api.checks(HEAD)], [want])
                 self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 0 if want == "passed" else 1)
+        for push, want in (("CANCELLED", ["passed"]), ("FAILURE", ["failed", "passed"])):  # the branch's push and its PR
+            api = FakeGitHub([("test", push, "CI", "push"), ("test", "SUCCESS", "CI", "pull_request")])
+            self.assertEqual(sorted(c["state"] for c in api.checks(HEAD)), want)
 
     # Bugs caught: 0, False positives: 0
     def test_github_required_check_must_come_from_the_required_app(self):
@@ -440,6 +445,25 @@ class Ci(unittest.TestCase):
         rc, out = run(p.cmd_merge, api, **merge_args())
         self.assertEqual(rc, 1)
         self.assertIn("test (not reported)", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_required_names_are_literal_and_a_commit_status_can_meet_them(self):
+        api = FakeGitHub([("build 3", "SUCCESS")], rules=[("build [3.12]", None)])
+        self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 1)
+        api.nodes.append({"__typename": "StatusContext", "context": "build [3.12]", "state": "PENDING"})
+        self.assertIn("build [3.12] (pending)", run(p.cmd_merge, api, **merge_args())[1])
+        api.nodes[-1]["state"] = "SUCCESS"
+        self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_unreadable_checks_block_only_where_checks_are_required(self):
+        for required, want in ((["test"], 1), ([], 0)):
+            for api in self.each([], required):
+                with unittest.mock.patch.object(api, "checks", side_effect=p.Fail("HTTP 502")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc, out = run(p.cmd_merge, api, **merge_args())
+                self.assertEqual(rc, want)
+                self.assertIn("the checks couldn't be read", out)
 
     # Bugs caught: 0, False positives: 0
     def test_forgejo_required_names_are_globs_and_none_named_means_every_check(self):
