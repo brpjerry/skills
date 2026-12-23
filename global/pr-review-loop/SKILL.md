@@ -13,7 +13,7 @@ The loop: **push → wait for the review of that exact commit → verify each fi
 |---|---|
 | `prloop.py doctor` | Shows the detected forge, repo and settings, and checks the API answers. Run it first on a new machine or repo. |
 | `prloop.py status N` | Head commit, draft/conflicts, CI on the head, review rounds, which commit the latest review covered, whether it was answered, PRs stacked on it. Exit 0 only when a review covers the head; CI doesn't change the exit code. |
-| `prloop.py wait N` | Polls until a review covers the head, then prints it. Exit 3 on timeout, 4 if the PR closed. Run it in the background. |
+| `prloop.py wait N` | Polls until a review covers the head, then prints it. Exit 3 on timeout, 4 if the PR closed, 2 at once if the PR doesn't exist or the forge refuses the login; other API errors are retried. Run it in the background. |
 | `prloop.py review N [--all] [--full] [--out FILE]` | Prints the latest review, trimmed (or all, or untrimmed), or saves it to a file for someone who can't reach the forge. |
 | `prloop.py watch [--every 60]` | Prints new reviews and comments on all open PRs; with `--every` it keeps going, which suits a monitor. |
 | `prloop.py merge N [--dry-run] [--method M]` | Refuses unless a review covers the head, the PR is open, not a draft and conflict-free, the checks its base branch requires have passed, and (with `reviewer.wants_feedback`) the latest review has a reply. Prints CI either way. Retargets PRs stacked on it, merges pinned to the reviewed head, and deletes the branch. |
@@ -79,7 +79,7 @@ Merge only when you're the one meant to: the owner asked you to, or you're the o
 1. `prloop.py merge N --dry-run`, and read the CI lines it prints.
    - `REFUSED` over a required check: fix it if it failed, wait for it if it is unfinished.
    - `NOTICE` with a failed or unfinished check: it doesn't block the merge, but name it in your report, so the owner knows what was merged over.
-2. `prloop.py merge N`. It retargets any PR stacked on this one to the base *before* merging. Deleting a base branch closes the PRs on it on GitHub, and a closed PR can't be retargeted. It merges with the configured method; a per-repo or `--method` override covers repos that need merge commits, e.g. upstream syncs. The merge is pinned to the head that was reviewed, so a late push makes it fail instead of slipping in.
+2. `prloop.py merge N`. It retargets any PR stacked on this one to the base *before* merging. Deleting a base branch closes the PRs on it on GitHub, and a closed PR can't be retargeted. It merges with the configured method; a per-repo or `--method` override covers repos that need merge commits, e.g. upstream syncs. The merge is pinned to the head that was reviewed, so a late push makes it fail instead of slipping in. If the merge call fails without a clear answer, it looks at the PR again before it moves anything back.
 3. `git fetch`, fast-forward your local base, and run the project's checks on the merged result.
 4. For each stacked PR it printed: rebase onto the new base with the `git rebase --onto` line it gives (after a squash merge, a plain rebase replays the parent's commits). Then force-push with lease, mark it ready since it's now the bottom of the stack, and start its loop at step 2.
 

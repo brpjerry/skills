@@ -1235,9 +1235,11 @@ def run_task(cfg, repo, task, ctx, args):
 
 
 @contextlib.contextmanager
-def locked(repo):
-    """One run per repo at a time; resumed timers fire together and queue here."""
+def locked(repo, task, dry_run):
+    """One run per repo at a time; resumed timers fire together and queue here. A run that never gets its turn is
+    recorded as failed, so the daily report shows it."""
     repo.dir.mkdir(parents=True, exist_ok=True)
+    start = now()
     with open(repo.dir / "lock", "w") as f:
         deadline = time.monotonic() + LOCK_WAIT_MINUTES * 60
         while True:
@@ -1246,7 +1248,12 @@ def locked(repo):
                 break
             except BlockingIOError:
                 if time.monotonic() > deadline:
-                    raise Failure(f"another run held the lock for over {LOCK_WAIT_MINUTES} minutes")
+                    note = f"another run held the lock for over {LOCK_WAIT_MINUTES} minutes"
+                    if not dry_run:  # only the record: state.json, with its failure counts, is the lock holder's
+                        repo.record({"task": task, "date": start.date().isoformat(),
+                                     "start": start.isoformat(timespec="seconds"),
+                                     "end": now().isoformat(timespec="seconds"), "status": "failed", "note": note})
+                    raise Failure(note)
                 time.sleep(15)
         yield
 
@@ -1256,7 +1263,7 @@ def cmd_run(args):
     # systemd stops units with SIGTERM; turn it into an exception so the checkout gets put back.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     ctx = Ctx(cfg, args.dry_run)
-    with locked(repo):
+    with locked(repo, args.task, args.dry_run):
         if args.task != "report":
             if not enabled(cfg, args.task):
                 print(f"{cfg['slug']} {args.task}: not enabled for this repo")
