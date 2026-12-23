@@ -79,6 +79,19 @@ class GlobalSkills(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("numeric/agents/openai.yaml" in e for e in errors), errors)
 
+    # Bugs caught: 0, False positives: 0
+    def test_invalid_frontmatter_fails_the_check_and_names_the_file(self):
+        self.skill("global", "tool")
+        md = self.root / "global/tool/SKILL.md"
+        flag = "disable-model-invocation: true\n"  # valid otherwise, so nothing else can fail the check
+        for text, reason in (("# tool\n", "must start with YAML frontmatter"),
+                             ("---\nname: [unclosed\n---\n", "invalid YAML frontmatter"),
+                             (f"---\nname: other\ndescription: Does a thing.\n{flag}---\n", "must match its directory")):
+            md.write_text(text)
+            rc, errors = self.run_check()
+            self.assertEqual((rc, len(errors)), (1, 1), errors)
+            self.assertTrue(errors[0].startswith("global/tool/SKILL.md: ") and reason in errors[0], errors)
+
     def test_names_cannot_collide_with_a_global_skill(self):
         self.skill("global", "tool")
         self.skill("skills", "tool")
