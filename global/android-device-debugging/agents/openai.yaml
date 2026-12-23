@@ -1,0 +1,5 @@
+interface:
+  short_description: "Debug an Android app on a device over adb without touching release installs or their data"
+
+policy:
+  allow_implicit_invocation: true
