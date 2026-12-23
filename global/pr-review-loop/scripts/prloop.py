@@ -835,6 +835,9 @@ def main(argv=None):
     try:
         cfg = load_config()
         api = detect(args, cfg)
+        if args.cmd in ("status", "wait", "merge") and not config_path().is_file():
+            print(f"warning: no config at {config_path()}, so any review of the head counts, even your own, and a merge "
+                  "needs no reply to it (see config.example.toml next to this script)", file=sys.stderr)
         return globals()[f"cmd_{args.cmd}"](api, args)
     except Fail as e:
         print(f"error: {e}", file=sys.stderr)

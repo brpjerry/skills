@@ -655,6 +655,23 @@ class Commands(unittest.TestCase):
             self.assertIn("findings", out.read_text())
 
     # Bugs caught: 0, False positives: 0
+    def test_commands_that_judge_reviews_warn_when_there_is_no_config_file(self):
+        api = FakeApi([pr()], reviews={7: [review(1, HEAD, "2026-11-28T21:00:00Z", commit=HEAD)]}, cfg=p.DEFAULTS)
+        with tempfile.TemporaryDirectory() as d:
+            config = Path(d) / "config.toml"
+            for argv in (["status", "7", "--json"], ["wait", "7", "--timeout", "0"], ["merge", "7", "--dry-run"]):
+                for exists in (False, True):
+                    with self.subTest(argv=argv, exists=exists):
+                        config.write_text("") if exists else config.unlink(missing_ok=True)
+                        out, err = io.StringIO(), io.StringIO()
+                        with unittest.mock.patch.dict(os.environ, PR_REVIEW_LOOP_CONFIG=str(config)), \
+                                unittest.mock.patch.object(p, "detect", return_value=api), \
+                                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            self.assertEqual(p.main(argv), 0)
+                        self.assertEqual(str(config) in err.getvalue(), not exists)
+                        self.assertNotIn(str(config), out.getvalue())  # stdout is for the result, which may be JSON
+
+    # Bugs caught: 0, False positives: 0
     def test_one_shot_watch_fails_loudly_but_reports_new_events_once(self):
         api = FakeApi([pr()], reviews={7: [review(1, HEAD, "2026-11-28T21:00:00Z")]},
                       comments={7: [comment(5, "2026-11-28T21:05:00Z", "Review feedback")]})

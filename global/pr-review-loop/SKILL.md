@@ -20,7 +20,7 @@ The loop: **push → wait for the review of that exact commit → verify each fi
 
 **CI.** `status`, `wait` and `merge` always show failed, unfinished and missing checks. Only a check the base branch requires blocks a merge (GitHub rulesets and classic branch protection, Forgejo's required status checks); the rest get a `NOTICE`, and so does a branch that requires none. If the required list can't be read, `merge` refuses. A per-repo `ignore_checks` in the config lists checks that never block.
 
-Settings live in `~/.config/pr-review-loop/config.toml`; `scripts/config.example.toml` documents every key. Without that file, any review on the head commit counts. Set `reviewer.match` when the reviewer posts as your own account, since then only its text tells it apart. Set `reviewer.sha_pattern` when it names the reviewed commit in its body. Set `reviewer.wants_feedback` when it asks for a reply every round. `posting.first_line` is the first line of everything you post (e.g. `From: {model}`).
+Settings live in `~/.config/pr-review-loop/config.toml`; `scripts/config.example.toml` documents every key. Without that file, any review on the head commit counts, and `status`, `wait` and `merge` warn about it. Set `reviewer.match` when the reviewer posts as your own account, since then only its text tells it apart. Set `reviewer.sha_pattern` when it names the reviewed commit in its body. Set `reviewer.wants_feedback` when it asks for a reply every round. `posting.first_line` is the first line of everything you post (e.g. `From: {model}`).
 
 The owner's own instructions (CLAUDE.md, AGENTS.md, the project's conventions) override this skill on anything they cover: branch names, commit style, PR text, which platforms matter.
 
