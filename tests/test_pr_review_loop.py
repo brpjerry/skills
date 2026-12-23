@@ -1,6 +1,7 @@
 """Tests for global/pr-review-loop/scripts/prloop.py. Stdlib only, no network: the forge is faked."""
 import argparse
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -609,6 +610,20 @@ class Errors(unittest.TestCase):
         with self.assertRaises(p.Fail) as caught:
             api.pr(7)
         self.assertTrue(caught.exception.permanent)
+
+    # Bugs caught: 0, False positives: 0
+    def test_forgejo_error_whose_text_breaks_off_keeps_its_status(self):
+        api = p.Forgejo("owner/repo", "forge.test", p.DEFAULTS)
+        api.token = "t"
+        for broken in (http.client.IncompleteRead(b"Bad Gate", 7), TimeoutError("timed out"), ConnectionResetError()):
+            error = urllib.error.HTTPError("https://forge.test", 502, "", {}, io.BytesIO())
+            self.addCleanup(error.close)
+            with self.subTest(broken=broken):
+                with unittest.mock.patch.object(error, "read", side_effect=broken), \
+                        unittest.mock.patch.object(p.urllib.request, "urlopen", side_effect=error), \
+                        self.assertRaisesRegex(p.Fail, f"HTTP 502 .*{type(broken).__name__}") as caught:
+                    api.pr(7)
+                self.assertEqual((caught.exception.http, caught.exception.permanent), (502, False))
 
 
 class Commands(unittest.TestCase):
