@@ -196,7 +196,19 @@ class Api:
         raise NotImplementedError
 
     def merge(self, pr, method, delete_branch):
+        """Merge a PR at the head that was checked. With delete_branch, returns what branch_gone() does."""
         raise NotImplementedError
+
+    def branch_gone(self, ref):
+        """Whether a branch no longer exists; None if the forge won't say."""
+        try:
+            self.get(f"repos/{self.slug}/branches/{urllib.parse.quote(ref)}")
+        except Fail as e:
+            if e.http == 404:
+                return True
+            print(f"warning: couldn't look up {ref}: {e}", file=sys.stderr)
+            return None
+        return False
 
     def pr(self, n):
         return norm_pr(self.get(f"repos/{self.slug}/pulls/{n}"))
@@ -306,12 +318,18 @@ class GitHub(Api):
     def merge(self, pr, method, delete_branch):
         self.send("PUT", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"merge_method": method, "sha": pr["head_sha"]})
-        if delete_branch and pr["same_repo"]:
-            try:
-                self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
-            except Fail as e:  # the merge happened; a leftover branch is only worth a warning
-                if "Reference does not exist" not in str(e):  # the repo may auto-delete merged branches
-                    print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
+        if not (delete_branch and pr["same_repo"]):
+            return False
+        try:
+            self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
+        except Fail as e:  # the merge happened; a leftover branch is only worth a warning
+            if "Reference does not exist" in str(e):  # the repo may auto-delete merged branches
+                return True
+            gone = self.branch_gone(pr["head_ref"])  # a call that timed out may have worked
+            if not gone:
+                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
+            return gone
+        return True
 
 
 class Forgejo(Api):
@@ -379,9 +397,11 @@ class Forgejo(Api):
         return [{"name": n, "app": None, "glob": True} for n in b.get("status_check_contexts") or ["*"]]
 
     def merge(self, pr, method, delete_branch):
+        delete = bool(delete_branch and pr["same_repo"])
         self.send("POST", f"repos/{self.slug}/pulls/{pr['number']}/merge",
-                  {"Do": method, "head_commit_id": pr["head_sha"],
-                   "delete_branch_after_merge": bool(delete_branch and pr["same_repo"])})
+                  {"Do": method, "head_commit_id": pr["head_sha"], "delete_branch_after_merge": delete})
+        # Forgejo keeps a branch that another open PR uses, and doesn't mention it.
+        return self.branch_gone(pr["head_ref"]) if delete else False
 
 
 def norm_pr(p):
@@ -785,7 +805,7 @@ def cmd_merge(api, args):
         put_back(api, pr, moved)
         raise
     try:
-        api.merge(pr, method, delete)
+        gone = api.merge(pr, method, delete)
     except Fail as error:
         merged = went_through(api, pr, error)
         if merged is None:  # the base is safe either way; back on a merged branch they would be closed with it
@@ -799,7 +819,10 @@ def cmd_merge(api, args):
         if delete and pr["same_repo"]:
             print(f"NOTICE: {pr['head_ref']} may still exist; delete it if nothing new is on it")
             delete = False
-    print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}" + (f"; deleted {pr['head_ref']}" if delete and pr["same_repo"] else ""))
+    ref = pr["head_ref"]
+    branch = {True: f"; deleted {ref}", False: f"; {ref} is still there", None: f"; {ref} may still be there"}[gone] \
+        if delete and pr["same_repo"] else ""
+    print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}{branch}")
     for k in kids:
         print(f"next: rebase #{k['number']} ({k['head_ref']}) onto the new {pr['base_ref']}:\n"
               f"  git fetch {args.remote} && git rebase --onto {args.remote}/{pr['base_ref']} {pr['head_sha']} {k['head_ref']}\n"
