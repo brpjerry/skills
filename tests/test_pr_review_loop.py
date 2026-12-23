@@ -79,6 +79,7 @@ class FakeApi(p.Api):
             if self.merged_anyway:
                 self.prs[pr["number"]] = {**pr, "state": "closed", "merged": True}
             raise self.merge_error
+        return delete_branch
 
     merged_anyway = False
 
@@ -86,6 +87,8 @@ class FakeApi(p.Api):
 class FakeGitHub(p.GitHub):
     """The real GitHub client over canned `gh api` answers in GitHub's shapes."""
     ACTIONS = 15368
+    delete_error = None  # what GitHub answers when asked to delete a branch
+    branches = ()        # other than main
 
     def __init__(self, checks=(), rules=(), classic=(), cfg=None):
         super().__init__("owner/repo", "github.com", cfg or p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
@@ -118,11 +121,16 @@ class FakeGitHub(p.GitHub):
             return [[raw_feedback()]]
         if "/pulls?state=open" in path:
             return [[raw_pr()]]
+        if "/branches/" in path:
+            return branch(path, self.branches)
         self.merged.append(args)
+        if "DELETE" in args and self.delete_error:
+            raise self.delete_error
 
 
 class FakeForgejo(p.Forgejo):
     """The real Forgejo client over canned API answers in Forgejo's shapes."""
+    branches = ()  # other than main
 
     def __init__(self, checks=(), required=None, cfg=None):
         super().__init__("owner/repo", "forge.test", cfg or p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
@@ -140,6 +148,8 @@ class FakeForgejo(p.Forgejo):
         if path.endswith("/branches/main"):
             return {"name": "main", "enable_status_check": self.required is not None,
                     "status_check_contexts": self.required or []}
+        if "/branches/" in path:
+            return branch(path, self.branches)
         if path.endswith("/pulls/7"):
             return raw_pr()
         if path.endswith("/reviews"):
@@ -147,6 +157,13 @@ class FakeForgejo(p.Forgejo):
         if path.endswith("/comments"):
             return [raw_feedback()]
         return [raw_pr()]
+
+
+def branch(path, existing):
+    name = path.partition("/branches/")[2]
+    if name not in existing:
+        raise p.Fail("Branch not found", http=404)
+    return {"name": name}
 
 
 def raw_pr():
@@ -352,6 +369,72 @@ class Merge(unittest.TestCase):
         self.assertIn("merge-merge #7", out)
         run(p.cmd_merge, api, **self.args())
         self.assertEqual(api.calls, [("merge", 7, HEAD, "merge", True)])
+
+
+class BranchAfterMerge(unittest.TestCase):
+    """The last line of a merge says what became of the branch, not what was asked for. Runs on both real clients."""
+
+    def merge(self, api, **kw):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, out = run(p.cmd_merge, api, **merge_args(**kw))
+        self.assertEqual(rc, 0)
+        return out.splitlines()[-1], err.getvalue()
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_deleted_branch_is_reported_as_deleted(self):
+        for api in (FakeGitHub(), FakeForgejo()):
+            with self.subTest(forge=api.kind):
+                self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_that_was_to_be_kept_is_not_mentioned(self):
+        for api in (FakeGitHub(), FakeForgejo()):
+            with self.subTest(forge=api.kind):
+                api.branches = ["feat/a"]
+                self.assertEqual(self.merge(api, keep_branch=True), ("merged #7 (squash) into main", ""))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_refused_deletion_on_github_is_not_reported_as_deleted(self):
+        api = FakeGitHub()
+        api.branches, api.delete_error = ["feat/a"], p.Fail("Resource not accessible (HTTP 403)", http=403)
+        line, err = self.merge(api)
+        self.assertEqual(line, "merged #7 (squash) into main; feat/a is still there")
+        self.assertIn("HTTP 403", err)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_github_had_already_deleted_counts_as_deleted(self):
+        api = FakeGitHub()
+        api.delete_error = p.Fail("gh: Reference does not exist (HTTP 422)", http=422)
+        self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_forgejo_kept_for_another_pr_is_not_reported_as_deleted(self):
+        api = FakeForgejo()  # Forgejo answers the merge with 200 and without a word about the branch
+        api.branches = ["feat/a"]
+        self.assertEqual(self.merge(api), ("merged #7 (squash) into main; feat/a is still there", ""))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_deletion_on_github_that_timed_out_but_worked_counts_as_deleted(self):
+        api = FakeGitHub()
+        api.delete_error = p.Fail("timed out")
+        self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_unknown_outcome_is_reported_as_unknown(self):
+        for api in (FakeGitHub(), FakeForgejo()):
+            with self.subTest(forge=api.kind):
+                api.delete_error = p.Fail("timed out")
+                real = api.get
+
+                def get(path):
+                    if path.endswith("/branches/feat/a"):
+                        raise p.Fail("timed out")
+                    return real(path)
+                with unittest.mock.patch.object(api, "get", get):
+                    line, err = self.merge(api)
+                self.assertEqual(line, "merged #7 (squash) into main; feat/a may still be there")
+                self.assertIn("timed out", err)
 
 
 class Status(unittest.TestCase):
