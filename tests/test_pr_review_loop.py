@@ -40,7 +40,8 @@ def comment(cid, at, body):
 
 def pr(n=7, head=HEAD, head_ref="feat/a", base_ref="main", **kw):
     return {"number": n, "title": f"PR {n}", "url": "", "state": "open", "merged": False, "draft": False,
-            "mergeable": True, "head_sha": head, "head_ref": head_ref, "base_ref": base_ref, "same_repo": True, **kw}
+            "mergeable": True, "head_sha": head, "head_ref": head_ref, "base_ref": base_ref, "same_repo": True,
+            "target": base_ref, "stack": None, **kw}
 
 
 class FakeApi(p.Api):
@@ -126,6 +127,88 @@ class FakeGitHub(p.GitHub):
         self.merged.append(args)
         if "DELETE" in args and self.delete_error:
             raise self.delete_error
+
+
+class FakeStack(p.GitHub):
+    """The real GitHub client over a repo with GitHub stack 116 in it: #7 on main, #8 on #7 and #9 on #8, all ready.
+
+    It merges, moves and closes PRs as GitHub does, and keeps every call that changes something in `sent`.
+    """
+    UUID = "362d643c-d3a9-4dab-a10a-5d8c7de57f68"
+
+    def __init__(self):
+        super().__init__("owner/repo", "github.com", p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
+        self.prs = {n: {"n": n, "head": f"{n}" * 40, "ref": f"feat/{n}", "base": base, "state": "open", "merged": False,
+                        "draft": False, "reviewed": True, "answered": True, "ci": "SUCCESS", "stacked": True}
+                    for n, base in ((7, "main"), (8, "feat/7"), (9, "feat/8"))}
+        self.sent, self.requested = [], None
+        self.answers = [self.result("pending", "Merge request is in progress.", uuid=self.UUID), "merge"]  # to each poll
+        self.on_request = self.result("pending", "Merge request enqueued.", uuid=self.UUID)
+        self.moves_next_pr, self.lands_unseen = True, False  # unseen: the request gets an error, but was carried out
+
+    @staticmethod
+    def result(status, message, **details):
+        return {"status": status, "details": {"message": message, **details}}
+
+    def raw(self, x):
+        repo = {"full_name": "owner/repo"}
+        stack = {"stack": {"base": {"ref": "main", "sha": None}, "id": 5683433, "number": 116, "position": x["n"] - 6, "size": 3}}
+        return {"number": x["n"], "title": f"PR {x['n']}", "html_url": "", "state": x["state"], "merged": x["merged"],
+                "draft": x["draft"], "mergeable": True, "head": {"sha": x["head"], "ref": x["ref"], "repo": repo},
+                "base": {"ref": x["base"], "repo": repo}, **(stack if x["stacked"] else {})}
+
+    def land(self, top):
+        """What a merge of a stacked PR does: it and all below it merge, and the next one moves to main, rebased."""
+        for x in self.prs.values():
+            if x["stacked"] and x["n"] <= top:
+                x.update(state="closed", merged=True)
+        if (above := self.prs.get(top + 1)) and self.moves_next_pr:
+            above.update(base="main", head="f" * 40)
+        return self.result("merged", "Pull request was merged.", sha="cb48bb66d26c79dc5862f8a45a0a5c33a408db3d")
+
+    def _gh(self, args, body=None):
+        path = args[-1] if body is None else args[2]
+        if args[0] == "-X":
+            self.sent.append((args[1], path.removeprefix("repos/owner/repo/"), body))
+        if args[0] == "graphql":
+            ci = next(x["ci"] for x in self.prs.values() if f"sha={x['head']}" in args)
+            return [{"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": [
+                {"__typename": "StatusContext", "context": "test", "state": ci}]}}}}}}]
+        if "DELETE" in args:
+            for x in self.prs.values():  # GitHub closes the open PRs on a branch that is deleted
+                if x["state"] == "open" and path.endswith(f"/heads/{x['base']}"):
+                    x["state"] = "closed"
+            return None
+        if path.endswith("/merge-async"):
+            self.requested = int(path.split("/")[-2])
+            if self.lands_unseen:
+                self.land(self.requested)
+            if isinstance(self.on_request, Exception):
+                raise self.on_request
+            return self.on_request
+        if path.endswith(f"/merge-async/{self.UUID}"):
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return self.land(self.requested) if answer == "merge" else answer
+        if path.endswith("/stacks/116"):
+            return {"id": 5683433, "number": 116, "base": {"ref": "main"}, "open": True, "pull_requests": [
+                {**self.raw(x), "merged_at": "2026-12-23T10:53:31Z" if x["merged"] else None}
+                for x in self.prs.values() if x["stacked"]]}
+        if "/rules/branches/" in path:  # only main requires a check
+            return [[{"type": "required_status_checks", "parameters": {
+                "required_status_checks": [{"context": "test", "integration_id": None}]}}] if "/main" in path else []]
+        if "/branches/" in path:
+            return {"name": path.partition("/branches/")[2]}
+        if "/pulls?state=open" in path:
+            return [[self.raw(x) for x in self.prs.values() if x["state"] == "open"]]
+        x = self.prs[int(path.partition("?")[0].split("/")[4])]
+        if "/reviews" in path:
+            r = review(x["n"], x["head"] if x["reviewed"] else OLD, "2026-11-28T21:00:00Z")
+            return [[{**raw_review(), "id": x["n"], "body": r["body"]}]]
+        if "/comments" in path:
+            return [[raw_feedback()] if x["answered"] else []]
+        return self.raw(x)
 
 
 class FakeForgejo(p.Forgejo):
@@ -369,6 +452,164 @@ class Merge(unittest.TestCase):
         self.assertIn("merge-merge #7", out)
         run(p.cmd_merge, api, **self.args())
         self.assertEqual(api.calls, [("merge", 7, HEAD, "merge", True)])
+
+
+class GitHubStack(unittest.TestCase):
+    """GitHub merges a stacked PR together with every open PR below it, so `merge` checks them all first."""
+
+    def merge(self, api, pr=8, **kw):
+        err = io.StringIO()
+        with unittest.mock.patch.object(p.time, "sleep"), contextlib.redirect_stderr(err):
+            rc, out = run(p.cmd_merge, api, **merge_args(pr=pr, **kw))
+        return rc, out, err.getvalue()
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_stacked_pr_merges_with_those_below_it_and_the_one_above_stays_open(self):
+        api = FakeStack()
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.sent, [
+            ("PUT", "pulls/8/merge-async", {"sha": "8" * 40, "merge_method": "squash", "merge_action": "direct_merge"}),
+            ("DELETE", "git/refs/heads/feat/7", None), ("DELETE", "git/refs/heads/feat/8", None)])
+        self.assertEqual([(x["n"], x["state"], x["merged"]) for x in api.prs.values()],
+                         [(7, "closed", True), (8, "closed", True), (9, "open", False)])
+        self.assertIn("merged #7, #8 (squash) into main", out)
+        self.assertIn("next: #9", out)
+        self.assertNotIn("git rebase", out)  # GitHub does that itself
+
+    # Bugs caught: 0, False positives: 0
+    def test_what_already_merged_from_the_stack_is_not_checked_again(self):
+        api = FakeStack()
+        api.land(7)
+        api.prs[7]["reviewed"] = False
+        api.prs[8]["head"] = "8" * 40
+        rc, out, _ = self.merge(api, pr=9)
+        self.assertEqual(rc, 0)
+        self.assertIn("merged #8, #9 (squash) into main", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_refuses_and_names_the_first_pr_below_that_is_not_ready(self):
+        for problem, why in (({"reviewed": False}, "no review covers head 7777777777 of #7"), ({"draft": True}, "#7 is a draft"),
+                             ({"answered": False}, "the latest review of #7 has no"), ({"state": "closed"}, "#7 is not open"),
+                             ({"ci": "FAILURE"}, r"#7: main requires checks that haven't passed on 7777777777: test \(failed\)")):
+            with self.subTest(problem=problem):
+                api = FakeStack()
+                api.prs[7].update(problem)
+                api.prs[8].update(reviewed=False)  # not ready either, but #7 comes first
+                rc, out, _ = self.merge(api, pr=9)
+                self.assertEqual((rc, api.sent), (1, []))
+                self.assertRegex(out, f"REFUSED: {why}")
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_chosen_pr_needs_the_checks_of_the_branch_below_the_stack(self):
+        api = FakeStack()
+        api.prs[8]["ci"] = "PENDING"  # feat/7, which #8 is based on, requires nothing
+        rc, out, _ = self.merge(api)
+        self.assertEqual((rc, api.sent), (1, []))
+        self.assertRegex(out, r"REFUSED: #8: main requires checks .*test \(pending\)")
+
+    # Bugs caught: 0, False positives: 0
+    def test_dry_run_names_the_group_and_changes_nothing(self):
+        api = FakeStack()
+        rc, out, _ = self.merge(api, dry_run=True)
+        self.assertEqual((rc, api.sent), (0, []))
+        self.assertIn("squash-merge into main, together: #7 at 7777777777, #8 at 8888888888", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_prints_githubs_reason_when_the_merge_fails(self):
+        for landed in (False, True):  # GitHub's guide says a failure can come after some of the PRs merged
+            with self.subTest(landed=landed):
+                api = FakeStack()
+                api.answers = [api.result("failed", "Merge conflict: the pull request could not be merged.")]
+                if landed:
+                    api.answers[0:0] = [api.on_request]
+                    real = api.stack
+                    api.stack = lambda n: [{**x, "merged": x["number"] == 7 and api.requested is not None} for x in real(n)]
+                rc, out, _ = self.merge(api)
+                self.assertEqual((rc, [c[0] for c in api.sent]), (1, ["PUT"]))
+                self.assertIn("REFUSED by GitHub: #7, #8: Merge conflict", out)
+                self.assertEqual("NOTICE: #7 did merge before that" in out, landed)
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_error_answer_with_a_result_is_used(self):
+        closed = p.Fail("gh: HTTP 400", http=400, answer=FakeStack.result("failed", "Pull request is closed."))
+        api = FakeStack()
+        api.on_request = closed
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSED by GitHub: #7, #8: Pull request is closed.", out)
+        api = FakeStack()  # a merge that is running already, say from a call that was cut off, is followed
+        api.on_request = p.Fail("gh: HTTP 409", http=409, answer=api.on_request)
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertIn("merged #7, #8", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_short_failure_does_not_end_the_wait_for_the_result(self):
+        api = FakeStack()
+        api.answers[1:1] = [p.Fail("gh: Server Error (HTTP 502)", http=502), p.Fail("timed out")]
+        rc, out, err = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertIn("HTTP 502", err)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_merge_call_that_timed_out_but_succeeded_counts_as_merged(self):
+        api = FakeStack()
+        api.on_request, api.lands_unseen = p.Fail("timed out"), True
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertIn("NOTICE: the merge call failed, but #8 is merged: timed out", out)
+        self.assertEqual([c[0] for c in api.sent], ["PUT"])  # the branches may have new commits by now
+
+    # Bugs caught: 0, False positives: 0
+    def test_says_when_nobody_knows_whether_the_group_merged(self):
+        unanswered, lost, endless = FakeStack(), FakeStack(), FakeStack()
+        unanswered.on_request = p.Fail("timed out")
+        lost.answers = [p.Fail("gh: Not Found (HTTP 404)", http=404)]
+        endless.answers = [endless.on_request] * 3
+        for api, why in ((unanswered, "timed out"), (lost, "Not Found"), (endless, "still merging #8")):
+            with self.subTest(why=why), unittest.mock.patch.object(p.time, "monotonic", side_effect=range(0, 9999, 300)), \
+                    self.assertRaisesRegex(p.Fail, f"(?s){why}.*can't tell whether #7, #8 merged"):
+                self.merge(api)
+            self.assertEqual([c[0] for c in api.sent], ["PUT"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_refused_request_is_not_called_unclear(self):
+        api = FakeStack()
+        api.on_request = p.Fail("gh: Validation Failed (HTTP 422)", http=422, answer={"message": "Validation Failed"})
+        with self.assertRaises(p.Fail) as caught:
+            self.merge(api)
+        self.assertEqual(str(caught.exception), "gh: Validation Failed (HTTP 422)")
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_an_open_pr_is_based_on_is_kept(self):
+        api = FakeStack()
+        api.moves_next_pr = False
+        api.prs[50] = {**api.prs[9], "n": 50, "ref": "feat/50", "base": "feat/7", "head": "5" * 40, "stacked": False}
+        rc, out, _ = self.merge(api)
+        self.assertEqual((rc, [c[0] for c in api.sent]), (0, ["PUT"]))
+        self.assertIn("feat/7 is still there: #50 is based on it", out)
+        self.assertIn("feat/8 is still there: #9 is based on it", out)
+        self.assertEqual((api.prs[9]["state"], api.prs[50]["state"]), ("open", "open"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_status_shows_the_stack_and_what_its_base_requires(self):
+        rc, out = run(p.cmd_status, FakeStack(), pr=8, json=False)
+        self.assertEqual(rc, 0)
+        self.assertIn("stack: 2 of 3 from the bottom of GitHub stack 116 on main", out)
+        self.assertIn("main requires test", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_chain_that_is_not_a_stack_keeps_the_old_calls(self):
+        api = FakeStack()
+        for x in api.prs.values():
+            x["stacked"] = False
+        rc, out, _ = self.merge(api, pr=7)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.sent, [("PATCH", "pulls/8", {"base": "main"}),
+                                    ("PUT", "pulls/7/merge", {"merge_method": "squash", "sha": "7" * 40}),
+                                    ("DELETE", "git/refs/heads/feat/7", None)])
+        self.assertIn(f"git rebase --onto origin/main {'7' * 40} feat/8", out)
 
 
 class BranchAfterMerge(unittest.TestCase):
@@ -657,8 +898,8 @@ class Normalize(unittest.TestCase):
 class Errors(unittest.TestCase):
     """Both clients say which errors waiting can't fix, from what `gh` prints and what Forgejo answers."""
 
-    def gh(self, stderr, returncode=1):
-        done = subprocess.CompletedProcess([], returncode, stdout="", stderr=stderr)
+    def gh(self, stderr, returncode=1, stdout=""):
+        done = subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
         api = p.GitHub("owner/repo", "github.com", p.DEFAULTS)
         with unittest.mock.patch.object(p.subprocess, "run", return_value=done), self.assertRaises(p.Fail) as caught:
             api.pr(7)
@@ -675,6 +916,14 @@ class Errors(unittest.TestCase):
                 ("error connecting to api.github.com", 1, None, False)):
             e = self.gh(stderr, code)
             self.assertEqual((e.http, e.permanent), (http, permanent), stderr)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_error_without_a_message_keeps_its_status_and_answer(self):
+        # An answer about a stack merge has its message further in, so gh prints only the status.
+        body = '{"status":"failed","details":{"message":"Pull request is closed."}}'
+        e = self.gh("gh: HTTP 400", stdout=body)
+        self.assertEqual((e.http, e.answer), (400, json.loads(body)))
+        self.assertIsNone(self.gh("gh: Bad Gateway (HTTP 502)", stdout="<html>").answer)
 
     # Bugs caught: 0, False positives: 0
     def test_forgejo_errors(self):
