@@ -329,6 +329,15 @@ class GitHub(Api):
                   {"merge_method": method, "sha": pr["head_sha"]})
         return self.delete_branch(pr["head_ref"]) if delete_branch and pr["same_repo"] else False
 
+    def tip(self, ref):
+        """The newest commit of a branch, None if the branch is gone."""
+        try:
+            return self.get(f"repos/{self.slug}/branches/{urllib.parse.quote(ref)}")["commit"]["sha"]
+        except Fail as e:
+            if e.http == 404:
+                return None
+            raise
+
     def delete_branch(self, ref):
         """Delete a merged branch; returns what branch_gone() does."""
         try:
@@ -344,7 +353,7 @@ class GitHub(Api):
 
     def stack(self, number):
         """The PRs of a stack, bottom first."""
-        return [{"number": p["number"], "state": p["state"], "merged": bool(p["merged_at"]), "head_ref": p["head"]["ref"]}
+        return [{"number": p["number"], "head_ref": p["head"]["ref"], "state": p["state"], "merged": bool(p["merged_at"])}
                 for p in self.get(f"repos/{self.slug}/stacks/{number}")["pull_requests"]]
 
     def merge_stack(self, pr, method):
@@ -639,7 +648,8 @@ def show_status(api, pr, g, kids, ci, out=None):
     print(f"  state={pr['state']}{draft} merged={pr['merged']} mergeable={pr['mergeable']} "
           f"{pr['head_ref']} -> {pr['base_ref']} head={pr['head_sha'][:10]}", file=out)
     if stack := pr["stack"]:
-        print(f"  stack: {stack['position']} of {stack['size']} from the bottom of GitHub stack {stack['number']} on {pr['target']}", file=out)
+        print(f"  stack: {stack['position']} of {stack['size']} from the bottom of GitHub stack {stack['number']} "
+              f"on {pr['target']}", file=out)
     latest = g["latest"]
     print(f"  reviews: {g['rounds']}" + (f", latest {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
     if api.cfg["reviewer"].get("wants_feedback"):
@@ -876,7 +886,7 @@ def merge_in_stack(api, pr, g, args, method, delete):
         # As for a single PR, the branches are left alone: someone may have pushed to them again since.
         print(f"NOTICE: the merge call failed, but #{pr['number']} is merged: {error}")
         if delete:
-            print("NOTICE: the branches may still exist; delete those with nothing new and no open PR on them")
+            print("NOTICE: the branches may still exist; delete those that have nothing new and that no open PR uses")
         result, delete = {"status": "merged"}, False
     if result["status"] != "merged":
         failed = result["status"] == "failed"
@@ -886,37 +896,48 @@ def merge_in_stack(api, pr, g, args, method, delete):
             print(f"NOTICE: {', '.join(landed)} did merge before that")
         return 1
     print(f"merged {names} ({method}) into {pr['target']}")
-    above = next((layer["number"] for layer in stack[at + 1:] if layer["state"] == "open"), None)
+    above = next((layer for layer in stack[at + 1:] if layer["state"] == "open"), None)
     if delete:
-        delete_group(api, group, above)
+        delete_group(api, group, above and above["number"])
     if above:
-        print(f"next: #{above} is the lowest open PR of the stack now, and GitHub rebases it onto {pr['target']} itself: fetch "
-              "its branch\n  before you work on it; its review loop starts over (mark it ready if it is a draft)")
+        ref = above["head_ref"]
+        print(f"next: #{above['number']} ({ref}) is the lowest open PR of the stack now, and GitHub rebases it itself.\n"
+              f"  Wait until its base is {pr['target']}, then git fetch {args.remote} and move your local {ref} to "
+              f"{args.remote}/{ref}\n  (git reset --hard if nothing is unpushed); its review loop starts over (mark it ready if it "
+              "is a draft)")
     return 0
 
 
 def delete_group(api, group, above):
-    """Delete the branches of PRs merged as a stack. One that an open PR is based on stays, or that PR would be closed.
+    """Delete the branches of PRs merged as a stack. A branch stays if an open PR uses it, since deleting it would close
+    that PR, or if it has commits from after the checks: a stack merge takes long enough for a late push.
 
     GitHub moves the next PR of the stack (above) to the base on its own, some time after the merge.
     """
-    refs, based = [x["head_ref"] for x in group], None
+    refs, numbers, others = {x["head_ref"] for x in group}, {x["number"] for x in group}, None
     for pause in MERGE_RECHECKS:
         time.sleep(pause)
         try:
-            based = [x for x in api.open_prs() if x["base_ref"] in refs]
+            others = [x for x in api.open_prs() if x["number"] not in numbers]
         except Fail as e:
+            others = None
             print(f"warning: {e}", file=sys.stderr)
             continue
-        if all(x["number"] != above for x in based):
+        if not any(x["number"] == above and x["base_ref"] in refs for x in others):
             break
-    for ref in refs:
-        if based is None:
-            print(f"  {ref} is still there: couldn't see whether an open PR is based on it")
-        elif users := [f"#{x['number']}" for x in based if x["base_ref"] == ref]:
-            print(f"  {ref} is still there: {', '.join(users)} is based on it")
+    for x in group:
+        ref, kept = x["head_ref"], None
+        if others is None:
+            kept = "couldn't see whether an open PR uses it"
+        elif users := [f"#{o['number']}" for o in others if ref == o["base_ref"] or o["same_repo"] and ref == o["head_ref"]]:
+            kept = f"{', '.join(users)} uses it"
         else:
-            print(f"  {branch_fate(ref, api.delete_branch(ref))}")
+            try:
+                if api.tip(ref) not in (None, x["head_sha"]):
+                    kept = "it has commits that weren't merged"
+            except Fail as e:
+                kept = f"couldn't look at it: {e}"
+        print(f"  {ref} is still there: {kept}" if kept else f"  {branch_fate(ref, api.delete_branch(ref))}")
 
 
 def cmd_merge(api, args):
@@ -987,10 +1008,12 @@ def main(argv=None):
     p.add_argument("--state", help="file of seen ids (default under ~/.local/state/pr-review-loop)")
     p = sub.add_parser("merge"); p.add_argument("pr", type=int)
     p.add_argument("--method", choices=["squash", "merge", "rebase"])
-    p.add_argument("--keep-branch", action="store_true"); p.add_argument("--force", action="store_true",
-                                                                         help="merge without a review of the head")
+    p.add_argument("--keep-branch", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="merge without a review of the head; in a GitHub stack for every PR that is merged")
     p.add_argument("--ignore-ci", action="store_true",
-                   help="merge although a required check failed, is unfinished or can't be read")
+                   help="merge although a required check failed, is unfinished or can't be read; in a GitHub stack "
+                        "for every PR that is merged")
     p.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     try:

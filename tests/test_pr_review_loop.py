@@ -199,7 +199,8 @@ class FakeStack(p.GitHub):
             return [[{"type": "required_status_checks", "parameters": {
                 "required_status_checks": [{"context": "test", "integration_id": None}]}}] if "/main" in path else []]
         if "/branches/" in path:
-            return {"name": path.partition("/branches/")[2]}
+            name = path.partition("/branches/")[2]
+            return {"name": name, "commit": {"sha": next((x["head"] for x in self.prs.values() if x["ref"] == name), "a" * 40)}}
         if "/pulls?state=open" in path:
             return [[self.raw(x) for x in self.prs.values() if x["state"] == "open"]]
         x = self.prs[int(path.partition("?")[0].split("/")[4])]
@@ -545,6 +546,14 @@ class GitHubStack(unittest.TestCase):
         self.assertIn("merged #7, #8", out)
 
     # Bugs caught: 0, False positives: 0
+    def test_a_place_in_a_merge_queue_is_not_reported_as_merged(self):
+        api = FakeStack()
+        api.on_request = api.result("enqueued", "Pull request is already in the merge queue.")
+        rc, out, _ = self.merge(api)
+        self.assertEqual((rc, [c[0] for c in api.sent]), (1, ["PUT"]))
+        self.assertIn("NOT MERGED YET: #7, #8: Pull request is already in the merge queue.", out)
+
+    # Bugs caught: 0, False positives: 0
     def test_a_short_failure_does_not_end_the_wait_for_the_result(self):
         api = FakeStack()
         api.answers[1:1] = [p.Fail("gh: Server Error (HTTP 502)", http=502), p.Fail("timed out")]
@@ -588,9 +597,36 @@ class GitHubStack(unittest.TestCase):
         api.prs[50] = {**api.prs[9], "n": 50, "ref": "feat/50", "base": "feat/7", "head": "5" * 40, "stacked": False}
         rc, out, _ = self.merge(api)
         self.assertEqual((rc, [c[0] for c in api.sent]), (0, ["PUT"]))
-        self.assertIn("feat/7 is still there: #50 is based on it", out)
-        self.assertIn("feat/8 is still there: #9 is based on it", out)
+        self.assertIn("feat/7 is still there: #50 uses it", out)
+        self.assertIn("feat/8 is still there: #9 uses it", out)
         self.assertEqual((api.prs[9]["state"], api.prs[50]["state"]), ("open", "open"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_that_is_the_head_of_another_open_pr_is_kept(self):
+        api = FakeStack()
+        api.prs[50] = {**api.prs[7], "n": 50, "base": "release", "stacked": False}  # feat/7 also goes to a release branch
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertIn("feat/7 is still there: #50 uses it", out)
+        self.assertIn("deleted feat/8", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_with_a_late_push_is_kept(self):
+        api = FakeStack()
+        land = api.land
+        api.land = lambda top: (land(top), api.prs[7].update(head="b" * 40))[0]  # pushed before the cleanup
+        rc, out, _ = self.merge(api)
+        self.assertEqual(rc, 0)
+        self.assertIn("feat/7 is still there: it has commits that weren't merged", out)
+        self.assertEqual([c[1] for c in api.sent if c[0] == "DELETE"], ["git/refs/heads/feat/8"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_no_branch_is_deleted_when_the_open_prs_cannot_be_read(self):
+        api = FakeStack()
+        with unittest.mock.patch.object(api, "open_prs", side_effect=p.Fail("gh: Server Error (HTTP 502)", http=502)):
+            rc, out, _ = self.merge(api)
+        self.assertEqual((rc, [c[0] for c in api.sent]), (0, ["PUT"]))
+        self.assertIn("merged #7, #8", out)
 
     # Bugs caught: 0, False positives: 0
     def test_status_shows_the_stack_and_what_its_base_requires(self):
