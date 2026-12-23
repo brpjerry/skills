@@ -75,9 +75,9 @@ Use this when agents can't reach the forge API. When a review of a head arrives:
 ## When an agent reports
 
 1. Read its report. If it says `BLOCKED` or `DONE_WITH_CONCERNS`, decide: fix it, re-ticket it, or take it to the owner.
-2. **Gate check:** `prloop.py status N` must show the head reviewed. Also check that the reply to that round exists, and that nothing in the latest review calls for a fix. Never merge right after a push. If the agent's wait is still running when it reports, it will pick the review up itself, so don't post feedback on its behalf; you'd create duplicate comments.
+2. **Gate check:** `prloop.py status N` must show the head reviewed, and it shows CI. Also check that the reply to that round exists, and that nothing in the latest review calls for a fix. Never merge right after a push. If the agent's wait is still running when it reports, it will pick the review up itself, so don't post feedback on its behalf; you'd create duplicate comments.
 3. Skim the diff for scope creep and for decisions the owner should hear about. Note those in the ledger.
-4. Merge with `prloop.py merge N`, then fetch and fast-forward the base, and run the checks on it. A failure on the base comes before anything else.
+4. Merge with `prloop.py merge N`. It refuses while a check the base branch requires has failed or is unfinished: send a failure back to the ticket's agent, and wait for a running check. Other failed or unfinished checks only print a `NOTICE`; note in the ledger what you merged over. Then fetch and fast-forward the base, and run the checks on it. A failure on the base comes before anything else.
 5. **Stacks and lanes:** send each stacked child's agent the rebase line that `merge` printed, and tell it to mark the PR ready. Parallel tickets touching the same files will need a rebase after each merge; the ticket's own agent does it.
 6. Update the ledger, record follow-ups in `FOLLOWUPS.md`, and dispatch whatever just became unblocked.
 

@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +47,7 @@ class FakeApi(p.Api):
         super().__init__("owner/repo", "forge.test", cfg or p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
         self.prs = {x["number"]: x for x in prs}
         self._reviews, self._comments, self.calls = reviews or {}, comments or {}, []
+        self._checks, self._required = [], []  # what norm_check() and required_checks() return
 
     def pr(self, n):
         return self.prs[n]
@@ -59,6 +61,12 @@ class FakeApi(p.Api):
     def comments(self, n):
         return self._comments.get(n, [])
 
+    def checks(self, sha):
+        return self._checks
+
+    def required_checks(self, base):
+        return self._required
+
     def retarget(self, n, base):
         self.calls.append(("retarget", n, base))
 
@@ -66,6 +74,87 @@ class FakeApi(p.Api):
         self.calls.append(("merge", pr["number"], pr["head_sha"], method, delete_branch))
         if getattr(self, "merge_error", None):
             raise p.Fail(self.merge_error)
+
+
+class FakeGitHub(p.GitHub):
+    """The real GitHub client over canned `gh api` answers in GitHub's shapes."""
+    ACTIONS = 15368
+
+    def __init__(self, checks=(), rules=(), classic=(), cfg=None):
+        super().__init__("owner/repo", "github.com", cfg or p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
+        self.nodes, self.rules, self.classic, self.merged = [self.node(i, *c) for i, c in enumerate(checks)], rules, classic, []
+
+    def node(self, i, name, result, workflow="CI", event="pull_request"):
+        status, conclusion = ("COMPLETED", result) if result.isupper() else (result, None)
+        return {"__typename": "CheckRun", "databaseId": i, "name": name, "status": status.upper(), "conclusion": conclusion,
+                "checkSuite": {"app": {"databaseId": self.ACTIONS}, "workflowRun": {"event": event, "workflow": {"name": workflow}}}}
+
+    def _gh(self, args, body=None):
+        path = args[-1] if args[0] != "graphql" else "graphql"
+        if path == "graphql":  # one node a page: the client must read them all
+            rollup = lambda nodes: {"contexts": {"pageInfo": {}, "nodes": nodes}} if nodes else None
+            return [{"data": {"repository": {"object": {"statusCheckRollup": rollup(n)}}}}
+                    for n in ([[x] for x in self.nodes] or [[]])]
+        if "/rules/branches/main" in path:
+            if isinstance(self.rules, Exception):
+                raise self.rules
+            return [[{"type": "deletion"}, {"type": "required_status_checks", "parameters": {
+                "required_status_checks": [{"context": n, "integration_id": a} for n, a in self.rules]}}]]
+        if path.endswith("/branches/main"):
+            return {"name": "main", "protection": {"required_status_checks": {
+                "contexts": list(self.classic), "checks": [{"context": n, "app_id": None} for n in self.classic]}}}
+        if path.endswith("/pulls/7"):
+            return raw_pr()
+        if "/pulls/7/reviews" in path:
+            return [[raw_review()]]
+        if "/issues/7/comments" in path:
+            return [[raw_feedback()]]
+        if "/pulls?state=open" in path:
+            return [[raw_pr()]]
+        self.merged.append(args)
+
+
+class FakeForgejo(p.Forgejo):
+    """The real Forgejo client over canned API answers in Forgejo's shapes."""
+
+    def __init__(self, checks=(), required=None, cfg=None):
+        super().__init__("owner/repo", "forge.test", cfg or p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED}))
+        self.statuses = [{"id": i, "context": n, "status": r} for i, (n, r) in enumerate(checks)]
+        self.required, self.merged = required, []
+
+    def _call(self, method, path, body=None):
+        if method != "GET":
+            self.merged.append((method, path, body))
+            return None
+        path, _, query = path.partition("?")
+        if path.endswith(f"/commits/{HEAD}/status"):
+            page = int(query.rpartition("page=")[2])
+            return {"state": "pending", "statuses": self.statuses[50 * (page - 1):50 * page]}
+        if path.endswith("/branches/main"):
+            return {"name": "main", "enable_status_check": self.required is not None,
+                    "status_check_contexts": self.required or []}
+        if path.endswith("/pulls/7"):
+            return raw_pr()
+        if path.endswith("/reviews"):
+            return [raw_review()]
+        if path.endswith("/comments"):
+            return [raw_feedback()]
+        return [raw_pr()]
+
+
+def raw_pr():
+    repo = {"full_name": "owner/repo"}
+    return {"number": 7, "title": "PR 7", "html_url": "", "state": "open", "merged": False, "draft": False,
+            "mergeable": True, "head": {"sha": HEAD, "ref": "feat/a", "repo": repo}, "base": {"ref": "main", "repo": repo}}
+
+
+def raw_review():
+    r = review(1, HEAD, "2026-11-28T21:00:00Z")
+    return {"id": 1, "user": {"login": "owner"}, "state": "COMMENT", "commit_id": HEAD, "body": r["body"], "submitted_at": r["at"]}
+
+
+def raw_feedback():
+    return {"id": 20, "user": {"login": "owner"}, "body": "**Review feedback**", "created_at": "2026-11-28T21:05:00Z"}
 
 
 def run(fn, api, **kw):
@@ -145,6 +234,11 @@ class Gate(unittest.TestCase):
         self.assertEqual(p.trim(body, [r"<details>.*?</details>", r"_Feedback on this review\?.*"]), "Summary\n\nKeep")
 
 
+def merge_args(**kw):
+    return {"pr": 7, "force": False, "ignore_ci": False, "method": None, "keep_branch": False, "dry_run": False,
+            "remote": "origin", **kw}
+
+
 class Merge(unittest.TestCase):
     def reviewed(self, n=7):
         return {n: [review(1, HEAD, "2026-11-28T21:00:00Z")]}
@@ -153,7 +247,7 @@ class Merge(unittest.TestCase):
         return {n: [comment(20, "2026-11-28T21:05:00Z", "From: X\n\n**Review feedback**\n1. Useful, fixed.")]}
 
     def args(self, **kw):
-        return {"pr": 7, "force": False, "method": None, "keep_branch": False, "dry_run": False, "remote": "origin", **kw}
+        return merge_args(**kw)
 
     # Bugs caught: 0, False positives: 1
     def test_stacked_children_are_retargeted_before_the_parent_merges(self):
@@ -230,6 +324,158 @@ class Status(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("NOT MET", out)
         self.assertIn("stacked on it: #8", out)
+
+
+class Ci(unittest.TestCase):
+    """CI is always shown, but only checks the base branch requires can stop a merge. Runs on both real clients."""
+
+    def clients(self, checks, required, cfg=None):
+        """Both forges with the same check results; results are GitHub's, lower-cased for Forgejo."""
+        yield FakeGitHub(checks, rules=[(n, FakeGitHub.ACTIONS) for n in required], cfg=cfg)
+        yield FakeGitHub(checks, classic=required, cfg=cfg)
+        forgejo = [(n, "pending" if r in ("queued", "in_progress") else r.lower()) for n, r in checks]
+        yield FakeForgejo(forgejo, list(required) or None, cfg=cfg)
+
+    def each(self, *args, **kw):
+        for i, api in enumerate(self.clients(*args, **kw)):
+            with self.subTest(forge=api.kind, i=i):
+                yield api
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_required_check_that_failed_is_running_or_never_started_blocks_the_merge(self):
+        for checks, state in (([("lint", "SUCCESS"), ("test", "FAILURE")], "failed"),
+                              ([("lint", "SUCCESS"), ("test", "in_progress")], "pending"),
+                              ([("lint", "SUCCESS")], "not reported"), ([], "not reported")):
+            for api in self.each(checks, ["test"]):
+                rc, out = run(p.cmd_merge, api, **merge_args(force=True))  # --force is about the review, not CI
+                self.assertEqual((rc, api.merged), (1, []))
+                self.assertRegex(out, rf"REFUSED: .*test \({state}\)")
+                self.assertNotIn("NOTICE", out)  # that's for a merge that goes ahead
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_optional_check_that_failed_or_is_running_is_shown_but_does_not_block(self):
+        checks = [("test", "SUCCESS"), ("gui", "FAILURE"), ("package", "queued")]
+        for required in (["test"], []):
+            for api in self.each(checks, required):
+                rc, out = run(p.cmd_merge, api, **merge_args())
+                self.assertEqual(rc, 0)
+                self.assertTrue(api.merged)
+                self.assertIn("NOTICE: CI: 1 failed, 1 pending, 1 passed", out)
+                self.assertIn("failed: gui (not required)", out)
+                self.assertIn("pending: package (not required)", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_passed_required_checks_merge_without_a_notice(self):
+        for api in self.each([("test", "SUCCESS"), ("docs", "SKIPPED")], ["test", "docs"]):
+            rc, out = run(p.cmd_merge, api, **merge_args())
+            self.assertEqual(rc, 0)
+            self.assertNotIn("NOTICE", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_repo_without_required_checks_merges_with_a_notice(self):
+        for checks in ([], [("test", "SUCCESS")]):
+            for api in self.each(checks, []):
+                rc, out = run(p.cmd_merge, api, **merge_args())
+                self.assertEqual(rc, 0)
+                self.assertRegex(out, "NOTICE: .*main requires no checks")
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_override_and_the_ignore_list_let_a_required_check_through(self):
+        ignoring = p.merge_dicts(p.DEFAULTS, {"reviewer": MARKED, "repos": {"owner/repo": {"ignore_checks": ["test (*)"]}}})
+        checks = [("test (linux)", "FAILURE")]
+        for api in self.each(checks, ["test (linux)"]):
+            rc, out = run(p.cmd_merge, api, **merge_args(ignore_ci=True))
+            self.assertEqual(rc, 0)
+            self.assertIn("NOTICE: --ignore-ci", out)
+        for api in self.each(checks, ["test (linux)"], cfg=ignoring):
+            rc, out = run(p.cmd_merge, api, **merge_args())
+            self.assertEqual(rc, 0)
+            self.assertIn("failed: test (linux) (ignored in the config)", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_status_shows_ci_without_changing_the_review_gate(self):
+        for api in self.each([("test", "FAILURE"), ("package", "in_progress")], ["test"]):
+            rc, out = run(p.cmd_status, api, pr=7, json=False)
+            self.assertEqual(rc, 0)
+            self.assertIn("CI: 1 failed, 1 pending; main requires test", out)
+            self.assertIn("failed: test (required)", out)
+            blocked = [c["name"] for c in json.loads(run(p.cmd_status, api, pr=7, json=True)[1])["ci"]["checks"] if c["blocks"]]
+            self.assertEqual(blocked, ["test"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_unreadable_required_checks_refuse_the_merge_but_not_the_status(self):
+        api = FakeGitHub([("test", "SUCCESS")], rules=p.Fail("gh api: HTTP 502"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc, out = run(p.cmd_merge, api, **merge_args())
+            self.assertEqual((rc, api.merged), (1, []))
+            self.assertRegex(out, "REFUSED: couldn't read which checks main requires")
+            self.assertEqual(run(p.cmd_status, api, pr=7, json=False)[0], 0)
+            self.assertEqual(run(p.cmd_merge, api, **merge_args(ignore_ci=True))[0], 0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_private_repo_on_the_free_plan_has_no_rulesets(self):
+        upgrade = p.Fail("gh api x: gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)")
+        self.assertEqual(FakeGitHub(rules=upgrade).required_checks("main"), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_rerun_replaces_a_result_but_another_workflow_does_not(self):
+        rerun = FakeGitHub([("test", "FAILURE"), ("test", "SUCCESS")])
+        self.assertEqual([c["state"] for c in rerun.checks(HEAD)], ["passed"])
+        other = FakeGitHub([("test", "FAILURE", "Nightly"), ("test", "SUCCESS", "CI")], rules=[("test", None)])
+        self.assertEqual(sorted(c["state"] for c in other.checks(HEAD)), ["failed", "passed"])
+        self.assertEqual(run(p.cmd_merge, other, **merge_args())[0], 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_cancelled_duplicate_run_does_not_hide_the_other_result(self):
+        # Two runs of one workflow start in the same second and one is cancelled; either can have the newer id.
+        for results, want in ((["CANCELLED", "SUCCESS"], "passed"), (["SUCCESS", "CANCELLED"], "passed"),
+                              (["in_progress", "CANCELLED"], "pending"), (["FAILURE", "CANCELLED"], "failed"),
+                              (["CANCELLED"], "failed")):
+            with self.subTest(results=results):
+                api = FakeGitHub([("test", r) for r in results], rules=[("test", FakeGitHub.ACTIONS)])
+                self.assertEqual([c["state"] for c in api.checks(HEAD)], [want])
+                self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 0 if want == "passed" else 1)
+        for push, want in (("CANCELLED", ["passed"]), ("FAILURE", ["failed", "passed"])):  # the branch's push and its PR
+            api = FakeGitHub([("test", push, "CI", "push"), ("test", "SUCCESS", "CI", "pull_request")])
+            self.assertEqual(sorted(c["state"] for c in api.checks(HEAD)), want)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_required_check_must_come_from_the_required_app(self):
+        api = FakeGitHub([("test", "SUCCESS")], rules=[("test", 999)])
+        rc, out = run(p.cmd_merge, api, **merge_args())
+        self.assertEqual(rc, 1)
+        self.assertIn("test (not reported)", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_github_required_names_are_literal_and_a_commit_status_can_meet_them(self):
+        api = FakeGitHub([("build 3", "SUCCESS")], rules=[("build [3.12]", None)])
+        self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 1)
+        api.nodes.append({"__typename": "StatusContext", "context": "build [3.12]", "state": "PENDING"})
+        self.assertIn("build [3.12] (pending)", run(p.cmd_merge, api, **merge_args())[1])
+        api.nodes[-1]["state"] = "SUCCESS"
+        self.assertEqual(run(p.cmd_merge, api, **merge_args())[0], 0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_unreadable_checks_block_only_where_checks_are_required(self):
+        for required, want in ((["test"], 1), ([], 0)):
+            for api in self.each([], required):
+                with unittest.mock.patch.object(api, "checks", side_effect=p.Fail("HTTP 502")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc, out = run(p.cmd_merge, api, **merge_args())
+                self.assertEqual(rc, want)
+                self.assertIn("the checks couldn't be read", out)
+
+    # Bugs caught: 0, False positives: 0
+    def test_forgejo_required_names_are_globs_and_none_named_means_every_check(self):
+        many = [(f"CI / unit {i} (push)", "success") for i in range(50)]
+        for required, extra, want in ((["CI / *"], ("CI / gui (push)", "failure"), 1),
+                                      (["CI / unit*"], ("CI / gui (push)", "failure"), 0),
+                                      ([], ("CI / gui (push)", "warning"), 1), ([], ("CI / gui (push)", "success"), 0)):
+            with self.subTest(required=required, extra=extra):
+                api = FakeForgejo([*many, extra], required)
+                rc, out = run(p.cmd_merge, api, **merge_args())
+                self.assertEqual(rc, want, out)
+        self.assertEqual(run(p.cmd_merge, FakeForgejo([], []), **merge_args())[0], 1)
 
 
 class LocalTimes(unittest.TestCase):

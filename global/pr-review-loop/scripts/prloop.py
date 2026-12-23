@@ -3,11 +3,11 @@
 
 Commands (run inside a checkout, or pass --repo):
   doctor                 show the detected forge, repo, config and whether the API answers
-  status <pr>            head, draft/mergeable, reviews and whether one covers the head; exit 0 when it does
+  status <pr>            head, draft/mergeable, CI, reviews and whether one covers the head; exit 0 when it does
   wait <pr>              poll until a review covers the current head, then print it (exit 3 on timeout)
   review <pr>            print the latest review (trimmed), or every review with --all
   watch                  print new reviews and comments on open PRs (once, or every N seconds with --every)
-  merge <pr>             gate check, retarget PRs stacked on it, merge, delete its branch
+  merge <pr>             gate check (review and required CI checks), retarget PRs stacked on it, merge, delete its branch
 
 Exit codes: 0 ok, 1 gate not met or merge refused, 2 usage/config/API error, 3 timeout, 4 PR not open.
 Machine settings: ~/.config/pr-review-loop/config.toml (see config.example.toml next to this script).
@@ -26,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 DEFAULTS = {
@@ -46,6 +47,25 @@ DEFAULTS = {
     "repos": {},
 }
 UNSUBMITTED = {"PENDING", "REQUEST_REVIEW"}  # a draft review (GitHub, Forgejo) or a review request (Forgejo)
+# Check results that count as passed, as both forges count them for a required check, and those still to come.
+# Anything else (failure, error, cancelled, timed_out, action_required, Forgejo's warning, ...) is failed.
+PASSED = {"success", "neutral", "skipped"}
+PENDING = {"pending", "expected"}
+# Every check run and commit status of a commit, with what tells a rerun from another workflow's check of the same name.
+CHECKS_QUERY = """
+query($owner: String!, $name: String!, $sha: GitObjectID!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { object(oid: $sha) { ... on Commit { statusCheckRollup {
+    contexts(first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on CheckRun { databaseId name status conclusion
+                          checkSuite { app { databaseId } workflowRun { event workflow { name } } } }
+        ... on StatusContext { context state }
+      }
+    }
+  } } } }
+}"""
 FJ_KEYS = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "forgejo-cli/keys.json"
 
 
@@ -183,6 +203,14 @@ class Api:
     def comments(self, n):
         return [norm_comment(c) for c in self.list(f"repos/{self.slug}/issues/{n}/comments")]
 
+    def checks(self, sha):
+        """The latest result of every check on a commit, as norm_check() dicts."""
+        raise NotImplementedError
+
+    def required_checks(self, base):
+        """The checks a branch requires before a merge: {name, app}, plus glob when name is a pattern (Forgejo)."""
+        raise NotImplementedError
+
     def retarget(self, n, base):
         self.send("PATCH", f"repos/{self.slug}/pulls/{n}", {"base": base})
 
@@ -217,6 +245,53 @@ class GitHub(Api):
 
     def send(self, method, path, body=None):
         return self._gh(["-X", method, path] + (["--input", "-"] if body is not None else []), body)
+
+    def checks(self, sha):
+        owner, name = self.slug.split("/")
+        pages = self._gh(["graphql", "--paginate", "--slurp", "-f", f"query={CHECKS_QUERY}",
+                          "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"sha={sha}"])
+        out, runs = [], {}
+        for page in pages or []:
+            rollup = (page["data"]["repository"]["object"] or {}).get("statusCheckRollup") or {}
+            for c in rollup.get("contexts", {}).get("nodes", []):
+                if c["__typename"] == "StatusContext":
+                    out.append(norm_check(c["context"], c["state"]))
+                    continue
+                suite = c.get("checkSuite") or {}
+                run = suite.get("workflowRun") or {}
+                app = (suite.get("app") or {}).get("databaseId")
+                key = c["name"], app, (run.get("workflow") or {}).get("name"), run.get("event")
+                # The newest run counts, so a rerun replaces the earlier result; the same workflow run for another
+                # event is a result of its own.
+                rank = c["conclusion"] != "CANCELLED", c["databaseId"]
+                if key not in runs or rank > runs[key][0]:
+                    done = c["status"] == "COMPLETED"
+                    runs[key] = rank, norm_check(c["name"], c["conclusion"] if done else "pending", app)
+        # A cancelled run says nothing about the commit, so it counts only when the workflow has no other run of the
+        # check: a push and its pull request, or two events a moment apart, can start two and cancel one.
+        live = {key[:3] for key, (rank, _) in runs.items() if rank[0]}
+        return out + [c for key, (rank, c) in runs.items() if rank[0] or key[:3] not in live]
+
+    def required_checks(self, base):
+        """From classic branch protection and from rulesets; both are readable without admin rights."""
+        branch = urllib.parse.quote(base)
+        classic = ((self.get(f"repos/{self.slug}/branches/{branch}") or {}).get("protection") or {}).get(
+            "required_status_checks") or {}
+        out = [{"name": c["context"], "app": c.get("app_id")} for c in classic.get("checks") or []]
+        out += [{"name": n, "app": None} for n in classic.get("contexts") or [] if n not in {r["name"] for r in out}]
+        try:
+            rules = self.list(f"repos/{self.slug}/rules/branches/{branch}")
+        except Fail as e:
+            if "Upgrade to GitHub" not in str(e):  # a private repo on the free plan can't have rulesets
+                raise
+            rules = []
+        for rule in rules:
+            if rule["type"] == "required_status_checks":
+                out += [{"name": c["context"], "app": c.get("integration_id")}
+                        for c in rule["parameters"]["required_status_checks"]]
+        # App id -1 is classic protection's "any app".
+        out = [{**r, "app": r["app"] if (r["app"] or 0) > 0 else None} for r in out]
+        return [r for i, r in enumerate(out) if r not in out[:i]]
 
     def merge(self, pr, method, delete_branch):
         self.send("PUT", f"repos/{self.slug}/pulls/{pr['number']}/merge",
@@ -277,6 +352,22 @@ class Forgejo(Api):
     def send(self, method, path, body=None):
         return self._call(method, path, body)
 
+    def checks(self, sha):
+        out, page = [], 1
+        while True:  # the combined status holds the latest result per context, paged
+            batch = (self.get(f"repos/{self.slug}/commits/{sha}/status?limit=50&page={page}") or {}).get("statuses") or []
+            out += [norm_check(c["context"], c["status"]) for c in batch]
+            if len(batch) < 50:
+                return out
+            page += 1
+
+    def required_checks(self, base):
+        b = self.get(f"repos/{self.slug}/branches/{urllib.parse.quote(base)}") or {}
+        if not b.get("enable_status_check"):
+            return []
+        # Status checks turned on without naming any: Forgejo then wants every check to pass, and at least one.
+        return [{"name": n, "app": None, "glob": True} for n in b.get("status_check_contexts") or ["*"]]
+
     def merge(self, pr, method, delete_branch):
         self.send("POST", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"Do": method, "head_commit_id": pr["head_sha"],
@@ -304,6 +395,12 @@ def norm_review(r):
 def norm_comment(c):
     return {"id": c["id"], "author": (c.get("user") or {}).get("login", "?"), "body": c.get("body") or "",
             "at": c.get("created_at") or ""}
+
+
+def norm_check(name, result, app=None):
+    result = (result or "").lower()
+    state = "passed" if result in PASSED else "pending" if result in PENDING else "failed"
+    return {"name": name, "state": state, "app": app}
 
 
 # ---------------------------------------------------------------- gate logic (pure)
@@ -382,6 +479,64 @@ def children(pr, open_prs):
     return [p for p in open_prs if p["base_ref"] == pr["head_ref"] and p["number"] != pr["number"]]
 
 
+def named(pattern, name):
+    return pattern == name or fnmatchcase(name, pattern)
+
+
+def ci_gate(checks, required, ignore=()):
+    """What a head's checks mean for a merge into its base. Only a required check that isn't ignored can block it.
+
+    checks or required is None when the forge didn't say.
+    """
+    def meets(rule, check):
+        same = named(rule["name"], check["name"]) if rule.get("glob") else rule["name"] == check["name"]
+        return same and (None in (rule["app"], check["app"]) or rule["app"] == check["app"])
+
+    rows = [{"name": c["name"], "state": c["state"], "required": any(meets(r, c) for r in required or [])}
+            for c in checks or []]
+    rows += [{"name": r["name"], "state": "not reported", "required": True}
+             for r in required or [] if not any(meets(r, c) for c in checks or [])]
+    for row in rows:
+        row["ignored"] = any(named(i, row["name"]) for i in ignore)
+        row["blocks"] = row["required"] and not row["ignored"] and row["state"] != "passed"
+    return {"checks": rows, "required": None if required is None else [r["name"] for r in required],
+            "checks_known": checks is not None}
+
+
+def ci_refusal(pr, ci):
+    if ci["required"] is None:
+        return f"couldn't read which checks {pr['base_ref']} requires (try again, or --ignore-ci)"
+    if blocking := [c for c in ci["checks"] if c["blocks"]]:
+        if not ci["checks_known"]:
+            return f"couldn't read CI, and {pr['base_ref']} requires checks (try again, or --ignore-ci)"
+        names = ", ".join(f"{c['name']} ({c['state']})" for c in blocking)
+        return f"{pr['base_ref']} requires checks that haven't passed on {pr['head_sha'][:10]}: {names} (or --ignore-ci)"
+    return None
+
+
+def ci_lines(pr, ci):
+    """CI for a person: one summary line, then the checks that haven't passed."""
+    rows, base = ci["checks"], pr["base_ref"]
+    states = ["failed", "pending", "not reported", "passed"]
+    counts = [f"{n} {s}" for s in states if (n := sum(c["state"] == s for c in rows))]
+    head = ", ".join(counts) or "no checks reported"
+    if not ci["checks_known"]:
+        head = "unknown, the checks couldn't be read"
+    if ci["required"] is None:
+        rule = f"couldn't read which checks {base} requires"
+    elif ci["required"]:
+        rule = f"{base} requires {', '.join(ci['required'])}"
+    else:
+        rule = f"{base} requires no checks, so CI can't block a merge"
+    lines = [f"CI: {head}; {rule}"]
+    for state in states[:-1] if ci["checks_known"] else []:
+        for c in rows:
+            if c["state"] == state:
+                why = "ignored in the config" if c["ignored"] else "required" if c["required"] else "not required"
+                lines.append(f"  {state}: {c['name']} ({why})")
+    return lines
+
+
 def merge_refusal(pr, g, force, rcfg):
     if pr["merged"] or pr["state"] != "open":
         return f"#{pr['number']} is not open (state={pr['state']}, merged={pr['merged']})"
@@ -398,7 +553,7 @@ def merge_refusal(pr, g, force, rcfg):
 
 # ---------------------------------------------------------------- commands
 
-def show_status(api, pr, g, kids, out=None):
+def show_status(api, pr, g, kids, ci, out=None):
     out = out or sys.stdout
     draft = " draft" if pr["draft"] else ""
     print(f"#{pr['number']} {pr['title']}\n  {pr['url']}", file=out)
@@ -408,6 +563,8 @@ def show_status(api, pr, g, kids, out=None):
     print(f"  reviews: {g['rounds']}" + (f", latest {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
     if api.cfg["reviewer"].get("wants_feedback"):
         print(f"  feedback comments: {g['feedback_comments']}; latest review answered: {g['latest_answered']}", file=out)
+    for line in ci_lines(pr, ci):
+        print(f"  {line}", file=out)
     for k in kids:
         print(f"  stacked on it: #{k['number']} {k['head_ref']}{' (draft)' if k['draft'] else ''}", file=out)
     print("  GATE: " + ("head reviewed" if g["reviewed"] else f"NOT MET: no review of {pr['head_sha'][:10]}"), file=out)
@@ -418,6 +575,21 @@ def load(api, n):
     return pr, gate(pr, api.reviews(n), api.comments(n), api.cfg["reviewer"])
 
 
+def load_ci(api, pr):
+    """The head's checks against what its base requires. An API error is shown and noted, not raised: CI that can't
+    be read shouldn't hide the rest of the status, and the merge gate decides what an unknown means."""
+    def read(what, fn, arg):
+        try:
+            return fn(arg)
+        except Fail as e:
+            print(f"warning: couldn't read {what}: {e}", file=sys.stderr)
+            return None
+
+    return ci_gate(read(f"the checks on {pr['head_sha'][:10]}", api.checks, pr["head_sha"]),
+                   read(f"the checks {pr['base_ref']} requires", api.required_checks, pr["base_ref"]),
+                   api.repo_cfg().get("ignore_checks", []))
+
+
 def cmd_doctor(api, _args):
     print(f"forge: {api.kind}  host: {api.host}  repo: {api.slug}")
     print(f"config: {config_path()} ({'found' if config_path().is_file() else 'not found, using defaults'})")
@@ -425,7 +597,8 @@ def cmd_doctor(api, _args):
     print(f"reviewer: match={r['match'] or '(any review)'} sha={'pattern' if r['sha_pattern'] else 'commit_id'} "
           f"wants_feedback={r['wants_feedback']} timeout={r['timeout_minutes']}m max_rounds={r['max_rounds']}")
     print(f"merge: method={api.repo_cfg().get('merge_method', api.cfg['merge']['method'])} "
-          f"delete_branch={api.cfg['merge']['delete_branch']}")
+          f"delete_branch={api.cfg['merge']['delete_branch']} "
+          f"ignore_checks={api.repo_cfg().get('ignore_checks', [])}")
     first = api.cfg["posting"]["first_line"]
     print(f"first line of posts: {first or '(none)'}")
     prs = api.open_prs()
@@ -436,12 +609,13 @@ def cmd_doctor(api, _args):
 def cmd_status(api, args):
     pr, g = load(api, args.pr)
     kids = children(pr, api.open_prs()) if pr["state"] == "open" else []
+    ci = load_ci(api, pr)
     if args.json:
         brief = lambda r: {k: v for k, v in (r or {}).items() if k != "body"} or None
         g = {**g, "latest": brief(g["latest"]), "head_review": brief(g["head_review"])}
-        print(json.dumps({"pr": pr, "gate": g, "stacked": [k["number"] for k in kids]}, indent=1))
+        print(json.dumps({"pr": pr, "gate": g, "ci": ci, "stacked": [k["number"] for k in kids]}, indent=1))
     else:
-        show_status(api, pr, g, kids)
+        show_status(api, pr, g, kids, ci)
     return 0 if g["reviewed"] else 1
 
 
@@ -486,7 +660,7 @@ def cmd_wait(api, args):
                 print(f"#{args.pr} is {'merged' if pr['merged'] else pr['state']}")
                 return 4
             if g["reviewed"]:
-                show_status(api, pr, g, [])
+                show_status(api, pr, g, [], load_ci(api, pr))
                 sys.stdout.write(print_review(api, g["head_review"], args.full))
                 return 0
         left = deadline - time.monotonic()
@@ -538,6 +712,16 @@ def cmd_merge(api, args):
     if why := merge_refusal(pr, g, args.force, api.cfg["reviewer"]):
         print(f"REFUSED: {why}")
         return 1
+    ci = load_ci(api, pr)
+    why = ci_refusal(pr, ci)
+    clean = ci["required"] and all(c["state"] == "passed" for c in ci["checks"])
+    refused = why and not args.ignore_ci
+    print(("" if clean or refused else "NOTICE: ") + "\n".join(ci_lines(pr, ci)))
+    if refused:
+        print(f"REFUSED: {why}")
+        return 1
+    if why:
+        print(f"NOTICE: --ignore-ci overrides this: {why}")
     method = args.method or api.repo_cfg().get("merge_method") or api.cfg["merge"]["method"]
     delete = api.cfg["merge"]["delete_branch"] and not args.keep_branch
     kids = children(pr, api.open_prs())
@@ -592,6 +776,8 @@ def main(argv=None):
     p.add_argument("--method", choices=["squash", "merge", "rebase"])
     p.add_argument("--keep-branch", action="store_true"); p.add_argument("--force", action="store_true",
                                                                          help="merge without a review of the head")
+    p.add_argument("--ignore-ci", action="store_true",
+                   help="merge although a required check failed, is unfinished or can't be read")
     p.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     try:
