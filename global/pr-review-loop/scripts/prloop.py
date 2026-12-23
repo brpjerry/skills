@@ -336,7 +336,11 @@ class Forgejo(Api):
             with urllib.request.urlopen(req, timeout=30) as r:
                 data = r.read()
         except urllib.error.HTTPError as e:
-            raise Fail(f"{method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:300]}", http=e.code)
+            try:
+                text = e.read().decode(errors="replace")[:300]
+            except (OSError, http.client.HTTPException) as broken:  # the handlers below don't cover this one
+                text = f"(couldn't read the error text: {broken!r})"
+            raise Fail(f"{method} {path}: HTTP {e.code} {text}", http=e.code)
         except urllib.error.URLError as e:
             raise Fail(f"{method} {path}: {e.reason}")
         except (OSError, http.client.HTTPException) as e:  # read timeouts, resets, truncated responses
