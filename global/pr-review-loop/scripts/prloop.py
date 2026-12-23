@@ -7,7 +7,8 @@ Commands (run inside a checkout, or pass --repo):
   wait <pr>              poll until a review covers the current head, then print it (exit 3 on timeout)
   review <pr>            print the latest review (trimmed), or every review with --all
   watch                  print new reviews and comments on open PRs (once, or every N seconds with --every)
-  merge <pr>             gate check (review and required CI checks), retarget PRs stacked on it, merge, delete its branch
+  merge <pr>             gate check (review and required CI checks), retarget PRs stacked on it, merge, delete its branch;
+                         in a GitHub stack: check it and every open PR below it, and merge them together
 
 Exit codes: 0 ok, 1 gate not met or merge refused, 2 usage/config/API error, 3 timeout, 4 PR not open.
 Machine settings: ~/.config/pr-review-loop/config.toml (see config.example.toml next to this script).
@@ -68,6 +69,8 @@ query($owner: String!, $name: String!, $sha: GitObjectID!, $endCursor: String) {
 }"""
 # Seconds before each look at a PR whose merge call got no clear answer: the forge may still be working on it.
 MERGE_RECHECKS = (0, 5, 10, 15)
+# Seconds between two looks at a merge GitHub runs in the background, and how long to keep looking.
+STACK_POLL, STACK_TIMEOUT = 4, 600
 FJ_KEYS = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "forgejo-cli/keys.json"
 
 
@@ -75,11 +78,12 @@ class Fail(Exception):
     """An error for the user. http is the status the forge answered with, None if there was no answer.
 
     permanent: trying again can't help (nothing there, login refused, no token).
+    answer: what the forge sent along with the error, None if that wasn't JSON.
     """
 
-    def __init__(self, msg, code=2, http=None, permanent=False):
+    def __init__(self, msg, code=2, http=None, permanent=False, answer=None):
         super().__init__(msg)
-        self.code, self.http = code, http
+        self.code, self.http, self.answer = code, http, answer
         self.permanent = permanent or http in (401, 404)
 
 
@@ -249,8 +253,13 @@ class GitHub(Api):
             raise Fail(f"gh api {' '.join(args)}: timed out")
         if r.returncode:
             err = "\n".join(l for l in r.stderr.splitlines() if not l.startswith(("hint:", "  "))).strip()
-            status = re.search(r"\(HTTP (\d{3})\)", err)
-            raise Fail(f"gh api {' '.join(args)}: {err or r.stdout.strip()}", http=int(status[1]) if status else None,
+            status = re.search(r"\(HTTP (\d{3})\)|^gh: HTTP (\d{3})$", err, re.M)  # the second when there is no message
+            try:
+                answer = json.loads(r.stdout)
+            except json.JSONDecodeError:
+                answer = None
+            raise Fail(f"gh api {' '.join(args)}: {err or r.stdout.strip()}", answer=answer,
+                       http=int(status[1] or status[2]) if status else None,
                        permanent=r.returncode == 4)  # gh's exit code for "not logged in"
         try:
             return json.loads(r.stdout) if r.stdout.strip() else None
@@ -318,18 +327,59 @@ class GitHub(Api):
     def merge(self, pr, method, delete_branch):
         self.send("PUT", f"repos/{self.slug}/pulls/{pr['number']}/merge",
                   {"merge_method": method, "sha": pr["head_sha"]})
-        if not (delete_branch and pr["same_repo"]):
-            return False
+        return self.delete_branch(pr["head_ref"]) if delete_branch and pr["same_repo"] else False
+
+    def tip(self, ref):
+        """The newest commit of a branch, None if the branch is gone."""
         try:
-            self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(pr['head_ref'])}")
+            return self.get(f"repos/{self.slug}/branches/{urllib.parse.quote(ref)}")["commit"]["sha"]
+        except Fail as e:
+            if e.http == 404:
+                return None
+            raise
+
+    def delete_branch(self, ref):
+        """Delete a merged branch; returns what branch_gone() does."""
+        try:
+            self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(ref)}")
         except Fail as e:  # the merge happened; a leftover branch is only worth a warning
             if "Reference does not exist" in str(e):  # the repo may auto-delete merged branches
                 return True
-            gone = self.branch_gone(pr["head_ref"])  # a call that timed out may have worked
+            gone = self.branch_gone(ref)  # a call that timed out may have worked
             if not gone:
-                print(f"warning: merged, but couldn't delete {pr['head_ref']}: {e}", file=sys.stderr)
+                print(f"warning: merged, but couldn't delete {ref}: {e}", file=sys.stderr)
             return gone
         return True
+
+    def stack(self, number):
+        """The PRs of a stack, bottom first."""
+        return [{"number": p["number"], "head_ref": p["head"]["ref"], "state": p["state"], "merged": bool(p["merged_at"])}
+                for p in self.get(f"repos/{self.slug}/stacks/{number}")["pull_requests"]]
+
+    def merge_stack(self, pr, method):
+        """Merge a PR of a stack and every open PR below it, which GitHub does in the background.
+
+        Returns its result: a status (merged, failed, or enqueued for a merge queue) and details with a message.
+        """
+        path = f"repos/{self.slug}/pulls/{pr['number']}/merge-async"
+        try:
+            result = self.send("PUT", path, {"sha": pr["head_sha"], "merge_method": method, "merge_action": "direct_merge"})
+        except Fail as e:
+            result = e.answer  # a PR that can't be merged (400) or already is being merged (409) gets a result too
+            if not (isinstance(result, dict) and "details" in result):
+                raise
+        uuid, deadline = result["details"].get("uuid"), time.monotonic() + STACK_TIMEOUT
+        while result["status"] == "pending":
+            if time.monotonic() >= deadline:
+                raise Fail(f"GitHub is still merging #{pr['number']} after {STACK_TIMEOUT // 60} min")
+            time.sleep(STACK_POLL)
+            try:
+                result = self.get(f"{path}/{uuid}")
+            except Fail as e:
+                if e.permanent:
+                    raise Fail(f"lost sight of a merge GitHub had accepted: {e}")
+                print(f"warning: {e}", file=sys.stderr)
+        return result
 
 
 class Forgejo(Api):
@@ -411,6 +461,7 @@ class Forgejo(Api):
 def norm_pr(p):
     head_repo = (p.get("head") or {}).get("repo") or {}
     base_repo = (p.get("base") or {}).get("repo") or {}
+    stack = p.get("stack")  # GitHub's stacked PRs; a chain of PRs nobody made a stack of has none
     return {
         "number": p["number"], "title": p.get("title", ""), "url": p.get("html_url", ""),
         "state": p.get("state"), "merged": bool(p.get("merged")), "draft": bool(p.get("draft")),
@@ -418,6 +469,9 @@ def norm_pr(p):
         "base_ref": p["base"]["ref"],
         # A deleted fork has head.repo = null: treat it as foreign, never as this repo's branch.
         "same_repo": bool(head_repo.get("full_name")) and head_repo.get("full_name") == base_repo.get("full_name"),
+        # What the PR merges into: in a stack that is the branch below the whole stack, whose rules GitHub applies.
+        "target": stack["base"]["ref"] if stack else p["base"]["ref"],
+        "stack": {"number": stack["number"], "position": stack["position"], "size": stack["size"]} if stack else None,
     }
 
 
@@ -539,18 +593,18 @@ def ci_gate(checks, required, ignore=()):
 
 def ci_refusal(pr, ci):
     if ci["required"] is None:
-        return f"couldn't read which checks {pr['base_ref']} requires (try again, or --ignore-ci)"
+        return f"couldn't read which checks {pr['target']} requires (try again, or --ignore-ci)"
     if blocking := [c for c in ci["checks"] if c["blocks"]]:
         if not ci["checks_known"]:
-            return f"couldn't read CI, and {pr['base_ref']} requires checks (try again, or --ignore-ci)"
+            return f"couldn't read CI, and {pr['target']} requires checks (try again, or --ignore-ci)"
         names = ", ".join(f"{c['name']} ({c['state']})" for c in blocking)
-        return f"{pr['base_ref']} requires checks that haven't passed on {pr['head_sha'][:10]}: {names} (or --ignore-ci)"
+        return f"{pr['target']} requires checks that haven't passed on {pr['head_sha'][:10]}: {names} (or --ignore-ci)"
     return None
 
 
 def ci_lines(pr, ci):
     """CI for a person: one summary line, then the checks that haven't passed."""
-    rows, base = ci["checks"], pr["base_ref"]
+    rows, base = ci["checks"], pr["target"]
     states = ["failed", "pending", "not reported", "passed"]
     counts = [f"{n} {s}" for s in states if (n := sum(c["state"] == s for c in rows))]
     head = ", ".join(counts) or "no checks reported"
@@ -579,9 +633,9 @@ def merge_refusal(pr, g, force, rcfg):
     if pr["mergeable"] is False:
         return f"#{pr['number']} has conflicts; rebase it first"
     if not force and not g["reviewed"]:
-        return f"no review covers head {pr['head_sha'][:10]} yet (wait for it, or --force)"
+        return f"no review covers head {pr['head_sha'][:10]} of #{pr['number']} yet (wait for it, or --force)"
     if not force and rcfg.get("wants_feedback") and not g["latest_answered"]:
-        return f"the latest review has no '{rcfg.get('feedback_marker')}' reply yet (post it, or --force)"
+        return f"the latest review of #{pr['number']} has no '{rcfg.get('feedback_marker')}' reply yet (post it, or --force)"
     return None
 
 
@@ -593,6 +647,9 @@ def show_status(api, pr, g, kids, ci, out=None):
     print(f"#{pr['number']} {pr['title']}\n  {pr['url']}", file=out)
     print(f"  state={pr['state']}{draft} merged={pr['merged']} mergeable={pr['mergeable']} "
           f"{pr['head_ref']} -> {pr['base_ref']} head={pr['head_sha'][:10]}", file=out)
+    if stack := pr["stack"]:
+        print(f"  stack: {stack['position']} of {stack['size']} from the bottom of GitHub stack {stack['number']} "
+              f"on {pr['target']}", file=out)
     latest = g["latest"]
     print(f"  reviews: {g['rounds']}" + (f", latest {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
     if api.cfg["reviewer"].get("wants_feedback"):
@@ -610,8 +667,8 @@ def load(api, n):
 
 
 def load_ci(api, pr):
-    """The head's checks against what its base requires. An API error is shown and noted, not raised: CI that can't
-    be read shouldn't hide the rest of the status, and the merge gate decides what an unknown means."""
+    """The head's checks against what the branch it merges into requires. An API error is shown and noted, not raised:
+    CI that can't be read shouldn't hide the rest of the status, and the merge gate decides what an unknown means."""
     def read(what, fn, arg):
         try:
             return fn(arg)
@@ -620,7 +677,7 @@ def load_ci(api, pr):
             return None
 
     return ci_gate(read(f"the checks on {pr['head_sha'][:10]}", api.checks, pr["head_sha"]),
-                   read(f"the checks {pr['base_ref']} requires", api.required_checks, pr["base_ref"]),
+                   read(f"the checks {pr['target']} requires", api.required_checks, pr["target"]),
                    api.repo_cfg().get("ignore_checks", []))
 
 
@@ -774,23 +831,123 @@ def put_back(api, pr, moved):
             print(f"warning: couldn't put #{k['number']} back on {pr['head_ref']}: {e}", file=sys.stderr)
 
 
-def cmd_merge(api, args):
-    pr, g = load(api, args.pr)
+def may_merge(api, pr, g, args):
+    """Run every merge check on a PR and print its CI. When one fails, say why and return False."""
     if why := merge_refusal(pr, g, args.force, api.cfg["reviewer"]):
         print(f"REFUSED: {why}")
-        return 1
+        return False
     ci = load_ci(api, pr)
     why = ci_refusal(pr, ci)
     clean = ci["required"] and all(c["state"] == "passed" for c in ci["checks"])
     refused = why and not args.ignore_ci
-    print(("" if clean or refused else "NOTICE: ") + "\n".join(ci_lines(pr, ci)))
+    who = f"#{pr['number']}: " if pr["stack"] else ""  # in a stack there are several to tell apart
+    print(("" if clean or refused else "NOTICE: ") + who + "\n".join(ci_lines(pr, ci)))
     if refused:
-        print(f"REFUSED: {why}")
-        return 1
+        print(f"REFUSED: {who}{why}")
+        return False
     if why:
-        print(f"NOTICE: --ignore-ci overrides this: {why}")
+        print(f"NOTICE: --ignore-ci overrides this: {who}{why}")
+    return True
+
+
+def branch_fate(ref, gone):
+    return {True: f"deleted {ref}", False: f"{ref} is still there", None: f"{ref} may still be there"}[gone]
+
+
+def merge_in_stack(api, pr, g, args, method, delete):
+    """Merge a PR of a GitHub stack. The open PRs below it are merged along with it, so all of them have to be ready."""
+    number = pr["stack"]["number"]
+    stack = api.stack(number)
+    at = [layer["number"] for layer in stack].index(pr["number"])
+    group = []
+    for layer in stack[:at]:
+        if not layer["merged"]:  # a closed one is refused: GitHub merges nothing above it
+            below, its_gate = load(api, layer["number"])
+            if not may_merge(api, below, its_gate, args):
+                return 1
+            group.append(below)
+    if not may_merge(api, pr, g, args):
+        return 1
+    group.append(pr)
+    names = ", ".join(f"#{x['number']}" for x in group)
+    if args.dry_run:
+        print(f"would:\n  {method}-merge into {pr['target']}, together: "
+              + ", ".join(f"#{x['number']} at {x['head_sha'][:10]}" for x in group))
+        if delete:
+            print("  delete their branches, except one that another open PR is based on")
+        return 0
+    try:
+        result = api.merge_stack(pr, method)
+    except Fail as error:
+        if not went_through(api, pr, error):
+            if error.http is not None and error.http < 500:
+                raise
+            raise Fail(f"{error}\ncan't tell whether {names} merged: look at them, or run this again to follow the merge")
+        # As for a single PR, the branches are left alone: someone may have pushed to them again since.
+        print(f"NOTICE: the merge call failed, but #{pr['number']} is merged: {error}")
+        if delete:
+            print("NOTICE: the branches may still exist; delete those that have nothing new and that no open PR uses")
+        result, delete = {"status": "merged"}, False
+    if result["status"] != "merged":
+        failed = result["status"] == "failed"
+        print(f"{'REFUSED by GitHub' if failed else 'NOT MERGED YET'}: {names}: {result['details']['message']}")
+        merged = {layer["number"] for layer in api.stack(number) if layer["merged"]}
+        if landed := [f"#{x['number']}" for x in group if x["number"] in merged]:
+            print(f"NOTICE: {', '.join(landed)} did merge before that")
+        return 1
+    print(f"merged {names} ({method}) into {pr['target']}")
+    above = next((layer for layer in stack[at + 1:] if layer["state"] == "open"), None)
+    if delete:
+        delete_group(api, group, above and above["number"])
+    if above:
+        ref = above["head_ref"]
+        print(f"next: #{above['number']} ({ref}) is the lowest open PR of the stack now, and GitHub rebases it itself.\n"
+              f"  Wait until its base is {pr['target']}, then git fetch {args.remote} and move your local {ref} to "
+              f"{args.remote}/{ref}\n  (git reset --hard if nothing is unpushed); its review loop starts over (mark it ready if it "
+              "is a draft)")
+    return 0
+
+
+def delete_group(api, group, above):
+    """Delete the branches of PRs merged as a stack. A branch stays if an open PR uses it, since deleting it would close
+    that PR, or if it has commits from after the checks: a stack merge takes long enough for a late push.
+
+    GitHub moves the next PR of the stack (above) to the base on its own, some time after the merge.
+    """
+    refs, numbers, others = {x["head_ref"] for x in group}, {x["number"] for x in group}, None
+    for pause in MERGE_RECHECKS:
+        time.sleep(pause)
+        try:
+            others = [x for x in api.open_prs() if x["number"] not in numbers]
+        except Fail as e:
+            others = None
+            print(f"warning: {e}", file=sys.stderr)
+            continue
+        if not any(x["number"] == above and x["base_ref"] in refs for x in others):
+            break
+    for x in group:
+        ref, kept = x["head_ref"], None
+        if others is None:
+            kept = "couldn't see whether an open PR uses it"
+        elif users := [f"#{o['number']}" for o in others if ref == o["base_ref"] or o["same_repo"] and ref == o["head_ref"]]:
+            kept = f"{', '.join(users)} uses it"
+        else:
+            try:
+                if api.tip(ref) not in (None, x["head_sha"]):
+                    kept = "it has commits that weren't merged"
+            except Fail as e:
+                kept = f"couldn't look at it: {e}"
+        print(f"  {ref} is still there: {kept}" if kept else f"  {branch_fate(ref, api.delete_branch(ref))}")
+
+
+def cmd_merge(api, args):
+    pr, g = load(api, args.pr)
     method = args.method or api.repo_cfg().get("merge_method") or api.cfg["merge"]["method"]
     delete = api.cfg["merge"]["delete_branch"] and not args.keep_branch
+    if pr["stack"]:
+        return merge_in_stack(api, pr, g, args, method, delete)
+    if not may_merge(api, pr, g, args):
+        return 1
     kids = children(pr, api.open_prs())
     plan = [f"retarget #{k['number']} from {pr['head_ref']} to {pr['base_ref']}" for k in kids]
     plan.append(f"{method}-merge #{pr['number']} at {pr['head_sha'][:10]} into {pr['base_ref']}")
@@ -823,10 +980,8 @@ def cmd_merge(api, args):
         if delete and pr["same_repo"]:
             print(f"NOTICE: {pr['head_ref']} may still exist; delete it if nothing new is on it")
             delete = False
-    ref = pr["head_ref"]
-    branch = {True: f"; deleted {ref}", False: f"; {ref} is still there", None: f"; {ref} may still be there"}[gone] \
-        if delete and pr["same_repo"] else ""
-    print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}{branch}")
+    print(f"merged #{pr['number']} ({method}) into {pr['base_ref']}"
+          + (f"; {branch_fate(pr['head_ref'], gone)}" if delete and pr["same_repo"] else ""))
     for k in kids:
         print(f"next: rebase #{k['number']} ({k['head_ref']}) onto the new {pr['base_ref']}:\n"
               f"  git fetch {args.remote} && git rebase --onto {args.remote}/{pr['base_ref']} {pr['head_sha']} {k['head_ref']}\n"
@@ -853,10 +1008,12 @@ def main(argv=None):
     p.add_argument("--state", help="file of seen ids (default under ~/.local/state/pr-review-loop)")
     p = sub.add_parser("merge"); p.add_argument("pr", type=int)
     p.add_argument("--method", choices=["squash", "merge", "rebase"])
-    p.add_argument("--keep-branch", action="store_true"); p.add_argument("--force", action="store_true",
-                                                                         help="merge without a review of the head")
+    p.add_argument("--keep-branch", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="merge without a review of the head; in a GitHub stack for every PR that is merged")
     p.add_argument("--ignore-ci", action="store_true",
-                   help="merge although a required check failed, is unfinished or can't be read")
+                   help="merge although a required check failed, is unfinished or can't be read; in a GitHub stack "
+                        "for every PR that is merged")
     p.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     try:
