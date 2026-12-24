@@ -125,8 +125,11 @@ class FakeGitHub(p.GitHub):
         if "/branches/" in path:
             return branch(path, self.branches)
         self.merged.append(args)
-        if "DELETE" in args and self.delete_error:
-            raise self.delete_error
+        if "DELETE" in args:
+            if self.delete_error is None or self.delete_error.http is None:  # without an answer, it still worked
+                self.branches = [b for b in self.branches if not path.endswith(f"/heads/{b}")]
+            if self.delete_error:
+                raise self.delete_error
 
 
 class FakeStack(p.GitHub):
@@ -186,7 +189,7 @@ class FakeStack(p.GitHub):
             if isinstance(self.on_request, Exception):
                 raise self.on_request
             return self.on_request
-        if path.endswith("/merge"):
+        if "PUT" in args and path.endswith("/merge"):
             self.prs[int(path.split("/")[-2])].update(state="closed", merged=True)
             return None
         if "PATCH" in args:
@@ -701,8 +704,9 @@ class SinglePrBranch(unittest.TestCase):
                     return gh(args, body)
                 with unittest.mock.patch.object(api, "_gh", fails_after_merge):
                     out, deleted, err = self.merge(api)
-                self.assertIn("merged #7 (squash) into main; feat/7 is still there: couldn't", out)
-                self.assertIn("HTTP 502", out + err)
+                self.assertIn("merged #7 (squash) into main; feat/7 may still be there", out)
+                self.assertIn("didn't delete feat/7: couldn't", err)
+                self.assertIn("HTTP 502", err)
                 self.assertEqual(deleted, [])
 
     # Bugs caught: 0, False positives: 0
@@ -730,7 +734,9 @@ class BranchAfterMerge(unittest.TestCase):
     def test_a_deleted_branch_is_reported_as_deleted(self):
         for api in (FakeGitHub(), FakeForgejo()):
             with self.subTest(forge=api.kind):
+                api.branches = ["feat/a"] if api.kind == "github" else []  # Forgejo deletes it as part of the merge
                 self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
+                self.assertNotIn("feat/a", api.branches)
 
     # Bugs caught: 0, False positives: 0
     def test_a_branch_that_was_to_be_kept_is_not_mentioned(self):
@@ -750,7 +756,10 @@ class BranchAfterMerge(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_a_branch_github_had_already_deleted_counts_as_deleted(self):
         api = FakeGitHub()
-        api.delete_error = p.Fail("gh: Reference does not exist (HTTP 422)", http=422)
+        self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
+        self.assertEqual([args[1] for args in api.merged], ["PUT"])
+        api = FakeGitHub()  # it is deleted between the look at it and our own request
+        api.branches, api.delete_error = ["feat/a"], p.Fail("gh: Reference does not exist (HTTP 422)", http=422)
         self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
 
     # Bugs caught: 0, False positives: 0
@@ -762,7 +771,7 @@ class BranchAfterMerge(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_a_deletion_on_github_that_timed_out_but_worked_counts_as_deleted(self):
         api = FakeGitHub()
-        api.delete_error = p.Fail("timed out")
+        api.branches, api.delete_error = ["feat/a"], p.Fail("timed out")
         self.assertEqual(self.merge(api), ("merged #7 (squash) into main; deleted feat/a", ""))
 
     # Bugs caught: 0, False positives: 0

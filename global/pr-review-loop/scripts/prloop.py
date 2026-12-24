@@ -355,27 +355,30 @@ class GitHub(Api):
         """Delete the branch of a merged PR, unless an open PR uses it (GitHub would close that PR with it) or it has
         commits from after the checks.
 
-        others: the other open PRs, None if they couldn't be read. Returns what branch_gone() does, or why the branch
-        was kept.
+        others: the other open PRs in this repo, None if they couldn't be read. Returns what branch_gone() does, or why
+        the branch was kept.
         """
         ref = pr["head_ref"]
         if others is None:
-            return "couldn't see whether an open PR uses it"
+            print(f"warning: didn't delete {ref}: couldn't see whether an open PR uses it", file=sys.stderr)
+            return None
         if users := [f"#{o['number']}" for o in others if ref == o["base_ref"] or o["same_repo"] and ref == o["head_ref"]]:
             return f"{', '.join(users)} uses it"
         try:
-            if self.tip(ref) not in (None, pr["head_sha"]):
-                return "it has commits that weren't merged"
+            tip = self.tip(ref)
         except Fail as e:
-            return f"couldn't look at it: {e}"
-        return self.delete_branch(ref)
+            print(f"warning: didn't delete {ref}: couldn't look at it: {e}", file=sys.stderr)
+            return None
+        if tip is None:  # the repo may auto-delete merged branches
+            return True
+        return self.delete_branch(ref) if tip == pr["head_sha"] else "it has commits that weren't merged"
 
     def delete_branch(self, ref):
         """Delete a merged branch; returns what branch_gone() does."""
         try:
             self.send("DELETE", f"repos/{self.slug}/git/refs/heads/{urllib.parse.quote(ref)}")
         except Fail as e:  # the merge happened; a leftover branch is only worth a warning
-            if "Reference does not exist" in str(e):  # the repo may auto-delete merged branches
+            if "Reference does not exist" in str(e):  # gone since we looked
                 return True
             gone = self.branch_gone(ref)  # a call that timed out may have worked
             if not gone:
@@ -975,7 +978,7 @@ def cmd_merge(api, args):
     plan = [f"retarget #{k['number']} from {pr['head_ref']} to {pr['base_ref']}" for k in kids]
     plan.append(f"{method}-merge #{pr['number']} at {pr['head_sha'][:10]} into {pr['base_ref']}")
     if delete and pr["same_repo"]:
-        plan.append(f"delete branch {pr['head_ref']}, unless something still needs it")
+        plan.append(f"delete branch {pr['head_ref']}, unless it gets new commits or another open PR uses it")
     if args.dry_run:
         print("would:\n  " + "\n  ".join(plan))
         return 0
