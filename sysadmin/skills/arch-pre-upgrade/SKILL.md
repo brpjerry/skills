@@ -13,6 +13,7 @@ Decide whether it's safe to run `yay -Syu` now, and list exactly what to do befo
 - This skill only researches and reports. Never run `yay -Syu`, `pacman -Syu`, `pacman -Sy`, or any other command that installs, removes, or upgrades packages, refreshes the sync database, or edits system files unless the user has a chance to approve or deny it first (e.g., via `agent-break-glass` or explicit confirmation in chat). To list pending updates, use `checkupdates` (repo packages, from pacman-contrib) and `yay -Qua` (AUR packages); neither changes the system.
 - Never build, source or run anything from an AUR package. Read `PKGBUILD` and `.install` files as text only.
 - Every finding needs a source: a link, a log line or command output. Mark anything you couldn't confirm as unconfirmed.
+- Don't add After items that ask the user to test something by hand if they'd notice it in regular use, such as apps, video or audio. List what might break under Possible breakages instead. Suggest a manual test only for something that doesn't come up in regular use, and say why it's needed.
 - Pick subagent models from `subagents.md` in the workspace root. Pass the model explicitly every time you start a subagent.
 
 ## 1. Snapshot

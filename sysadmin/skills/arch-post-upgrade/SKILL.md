@@ -12,6 +12,7 @@ Confirm the last `yay -Syu` left the system healthy, and list exactly what's lef
 
 - This skill only checks and reports. Don't run anything that needs root or changes the system: no package installs or rebuilds, no edits under `/etc`, no service restarts. Give the user the exact commands instead.
 - Every finding needs a source: a log line or command output.
+- Don't ask the user to test something by hand if they'd notice it in regular use, such as apps, video or audio. This includes After items from the pre-upgrade report. Test what you can yourself, and list the rest in the report as not tested. Suggest a manual test only for something that doesn't come up in regular use, and say why it's needed.
 
 ## 1. What changed
 
@@ -30,7 +31,7 @@ Confirm the last `yay -Syu` left the system healthy, and list exactly what's lef
 5. **Services:** run `systemctl --failed` and `systemctl --user --failed`. Compare them with the failed units in the pre-upgrade snapshot, so earlier failures aren't blamed on the upgrade. If the system hasn't rebooted, list running services whose packages were upgraded; they need a restart.
 6. **Remote access:** if this session is over SSH and `openssh`, networking or `pam` was upgraded, tell the user to restart `sshd` if needed and confirm a new SSH login works before rebooting or closing this session.
 7. **Errors:** if the system has rebooted, compare `journalctl -b -p err` with the boot before the upgrade and report new errors. If it hasn't, check `journalctl --since "<upgrade time>" -p err`.
-8. **Desktop:** if a desktop was upgraded and this session runs inside it, check for config errors (Hyprland: `hyprctl configerrors`). Over SSH, list it for the user to check at the machine.
+8. **Desktop:** if a desktop was upgraded and this session runs inside it, check for config errors (Hyprland: `hyprctl configerrors`). If you can't reach the desktop over SSH, list it as not checked.
 9. **Leftovers (FYI):** new orphans (`pacman -Qdt`), and packages dropped from the repos that now show up in `pacman -Qm`.
 
 ## 3. Report
