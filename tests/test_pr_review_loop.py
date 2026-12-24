@@ -175,8 +175,8 @@ class FakeStack(p.GitHub):
             return [{"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": [
                 {"__typename": "StatusContext", "context": "test", "state": ci}]}}}}}}]
         if "DELETE" in args:
-            for x in self.prs.values():  # GitHub closes the open PRs on a branch that is deleted
-                if x["state"] == "open" and path.endswith(f"/heads/{x['base']}"):
+            for x in self.prs.values():  # GitHub closes the open PRs on or from a branch that is deleted
+                if x["state"] == "open" and path.endswith((f"/heads/{x['base']}", f"/heads/{x['ref']}")):
                     x["state"] = "closed"
             return None
         if path.endswith("/merge-async"):
@@ -186,6 +186,11 @@ class FakeStack(p.GitHub):
             if isinstance(self.on_request, Exception):
                 raise self.on_request
             return self.on_request
+        if path.endswith("/merge"):
+            self.prs[int(path.split("/")[-2])].update(state="closed", merged=True)
+            return None
+        if "PATCH" in args:
+            self.prs[int(path.split("/")[-1])].update(body)
         if path.endswith(f"/merge-async/{self.UUID}"):
             answer = self.answers.pop(0)
             if isinstance(answer, Exception):
@@ -247,7 +252,7 @@ def branch(path, existing):
     name = path.partition("/branches/")[2]
     if name not in existing:
         raise p.Fail("Branch not found", http=404)
-    return {"name": name}
+    return {"name": name, "commit": {"sha": HEAD}}
 
 
 def raw_pr():
@@ -648,6 +653,69 @@ class GitHubStack(unittest.TestCase):
         self.assertIn(f"git rebase --onto origin/main {'7' * 40} feat/8", out)
 
 
+class SinglePrBranch(unittest.TestCase):
+    """Merging one GitHub PR deletes its branch only when nothing needs it any more, as for a stack."""
+
+    def merge(self, api):
+        for x in api.prs.values():
+            x["stacked"] = False
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, out = run(p.cmd_merge, api, **merge_args(pr=7))
+        self.assertEqual((rc, api.prs[7]["merged"]), (0, True))
+        return out, [c[1] for c in api.sent if c[0] == "DELETE"], err.getvalue()
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_with_a_late_push_is_kept(self):
+        api = FakeStack()
+        send = api.send
+
+        def push_after_merge(method, path, body=None):
+            result = send(method, path, body)
+            if path.endswith("/pulls/7/merge"):
+                api.prs[7]["head"] = "b" * 40
+            return result
+        with unittest.mock.patch.object(api, "send", push_after_merge):
+            out, deleted, _ = self.merge(api)
+        self.assertIn("merged #7 (squash) into main; feat/7 is still there: it has commits that weren't merged", out)
+        self.assertEqual(deleted, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_branch_that_is_the_head_of_another_open_pr_is_kept(self):
+        api = FakeStack()
+        api.prs[50] = {**api.prs[7], "n": 50, "base": "release"}  # feat/7 also goes to a release branch
+        out, deleted, _ = self.merge(api)
+        self.assertIn("feat/7 is still there: #50 uses it", out)
+        self.assertEqual((deleted, api.prs[50]["state"]), ([], "open"))
+
+    # Bugs caught: 0, False positives: 0
+    def test_the_branch_is_kept_when_the_open_prs_or_the_branch_cannot_be_read(self):
+        for unreadable in ("/pulls?state=open", "/branches/feat/7"):
+            with self.subTest(unreadable=unreadable):
+                api = FakeStack()
+                gh = api._gh
+
+                def fails_after_merge(args, body=None):
+                    if api.prs[7]["merged"] and unreadable in args[-1]:
+                        raise p.Fail("gh: Server Error (HTTP 502)", http=502)
+                    return gh(args, body)
+                with unittest.mock.patch.object(api, "_gh", fails_after_merge):
+                    out, deleted, err = self.merge(api)
+                self.assertIn("merged #7 (squash) into main; feat/7 is still there: couldn't", out)
+                self.assertIn("HTTP 502", out + err)
+                self.assertEqual(deleted, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_fork_branch_and_its_namesake_here_are_left_alone(self):
+        api = FakeStack()
+        raw = api.raw
+        fork = {"full_name": "someone/repo"}
+        api.raw = lambda x: {**raw(x), "head": {**raw(x)["head"], "repo": fork}} if x["n"] == 7 else raw(x)
+        out, deleted, _ = self.merge(api)
+        self.assertIn("merged #7 (squash) into main\n", out)
+        self.assertEqual(deleted, [])
+
+
 class BranchAfterMerge(unittest.TestCase):
     """The last line of a merge says what became of the branch, not what was asked for. Runs on both real clients."""
 
@@ -701,11 +769,13 @@ class BranchAfterMerge(unittest.TestCase):
     def test_an_unknown_outcome_is_reported_as_unknown(self):
         for api in (FakeGitHub(), FakeForgejo()):
             with self.subTest(forge=api.kind):
-                api.delete_error = p.Fail("timed out")
+                api.branches, api.delete_error = ["feat/a"], p.Fail("timed out")
                 real = api.get
 
                 def get(path):
-                    if path.endswith("/branches/feat/a"):
+                    # GitHub's branch is looked at before the deletion too, and that works here.
+                    asked = api.kind == "forgejo" or any("DELETE" in call for call in api.merged)
+                    if path.endswith("/branches/feat/a") and asked:
                         raise p.Fail("timed out")
                     return real(path)
                 with unittest.mock.patch.object(api, "get", get):
@@ -978,6 +1048,18 @@ class Errors(unittest.TestCase):
         with self.assertRaises(p.Fail) as caught:
             api.pr(7)
         self.assertTrue(caught.exception.permanent)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_forgejo_connection_error_without_a_text_names_its_type(self):
+        api = p.Forgejo("owner/repo", "forge.test", p.DEFAULTS)
+        api.token = "t"
+        for error, reason in ((ConnectionResetError(), "ConnectionResetError"),
+                              (http.client.BadStatusLine("\r\n"), "BadStatusLine"),
+                              (urllib.error.URLError(TimeoutError()), "TimeoutError"),
+                              (TimeoutError("timed out"), "timed out"), (urllib.error.URLError("refused"), "refused")):
+            with self.subTest(error=error), self.assertRaisesRegex(p.Fail, f"pulls/7: {reason}"), \
+                    unittest.mock.patch.object(p.urllib.request, "urlopen", side_effect=error):
+                api.pr(7)
 
     # Bugs caught: 0, False positives: 0
     def test_forgejo_error_whose_text_breaks_off_keeps_its_status(self):
