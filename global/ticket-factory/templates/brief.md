@@ -51,23 +51,23 @@ branch, base, whether to open the PR ready or as a draft, and the first line for
 
 ## 6. Commit, PR and review
 - Commit style: {commit_style}. End commit messages with the attribution your session gives you.
-- Push, then open the PR as your dispatch says (ready or draft) and run the review loop with the
-  **pr-review-loop** skill. {If review_loop = "orchestrator": instead stop after the PR is open (or after
-  pushing, if you can't open it; say so in the report). Review texts will be given to you as files,
-  and you don't post on the PR.}
+- Push, then run the review loop with the **pr-review-loop** skill, which says when to open the PR. Your
+  dispatch says whether it is ready or stays a draft. {If review_loop = "orchestrator": instead stop after
+  pushing and report. Review texts will be given to you as files, and you'll be told when to open the PR.
+  If the reviewer posts on PRs, open the PR before you report, or say that you can't.}
 - PR body: the first line from your dispatch, then `## Summary`, `## Verification of reported issues`
   (if any), `## Verification` (commands, results, test counts), `## Live verification needed` (if any),
   then the attribution.
 - **Don't merge.** The orchestrator checks the gate and merges.
 - If the base moves and the PR conflicts, rebase onto the fetched base, rerun the checks,
-  `--force-with-lease`, and treat it as a new push (wait for the new review).
+  `--force-with-lease`, and treat it as a new push (get a new review).
 
 ## 7. Final report (your last message; under 200 words, details belong in the PR)
 
 ```
 STATUS: DONE | DONE_WITH_CONCERNS | BLOCKED
 PR: <url>   HEAD: <short sha>   REVIEWED_HEAD: <short sha the last review covered>
-ROUNDS: <n>   FIXED: <finding numbers>   DECLINED: <numbers with 3-6 word reasons>
+ROUNDS: <n>   FIXED: <finding numbers>   DECLINED: <numbers with 3-6 word reasons>   (per round)
 UNVERIFIED ITEMS: <item: Confirmed | Not reproduced>
 LIVE CHECKS: <one line each, or none>
 FOLLOW-UPS: <one line each, or none>

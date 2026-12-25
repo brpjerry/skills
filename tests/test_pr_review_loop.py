@@ -1138,7 +1138,7 @@ class Commands(unittest.TestCase):
                     with self.subTest(argv=argv, exists=exists):
                         config.write_text("") if exists else config.unlink(missing_ok=True)
                         out, err = io.StringIO(), io.StringIO()
-                        with unittest.mock.patch.dict(os.environ, PR_REVIEW_LOOP_CONFIG=str(config)), \
+                        with unittest.mock.patch.dict(os.environ, PR_REVIEW_LOOP_CONFIG=str(config), XDG_CONFIG_HOME=d), \
                                 unittest.mock.patch.object(p, "detect", return_value=api), \
                                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                             self.assertEqual(p.main(argv), 0)
@@ -1162,6 +1162,106 @@ class Commands(unittest.TestCase):
             api.open_prs = broken
             with self.assertRaises(p.Fail):
                 run(p.cmd_watch, api, every=None, state=state)
+
+
+class LocalReviews(unittest.TestCase):
+    """Reviews of local-autoreviewer, which its client saves in the repository instead of posting them."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.repo = self.home / "checkout"
+        for args in (["init", "-q", self.repo], ["-C", self.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                                "commit", "-q", "--allow-empty", "-m", "x"],
+                     ["-C", self.repo, "worktree", "add", "-q", "-b", "other", self.home / "worktree"]):
+            subprocess.run(["git", *args], check=True, capture_output=True)
+        env = unittest.mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home),
+                                       PR_REVIEW_LOOP_CONFIG=str(self.home / "config.toml"))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def connect(self):
+        (self.home / "local-autoreviewer").mkdir()
+        (self.home / "local-autoreviewer/client.toml").write_text("")
+
+    def save(self, number, sha=HEAD, **changes):
+        folder = self.repo / ".git/local-autoreviewer" / str(number)
+        folder.mkdir(parents=True)
+        (folder / "review.json").write_text(json.dumps({
+            "id": number, "repo": "forge.test/owner/repo", "branch": "feat/a", "sha": sha, "state": "done",
+            "reviewer": "codex", "finished_at": 1798189983.07 + number, **changes}))
+        (folder / "review.md").write_text(f"# Review {number}\n")
+
+    def api(self, host="forge.test", **kw):
+        api = FakeApi([pr(**kw)], cfg=p.load_config())
+        api.host = host
+        api.checkout = str(self.home / "worktree")  # the reviews are the same in every worktree
+        return api
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_connected_machine_uses_them_whatever_is_set_for_a_reviewer_that_posts(self):
+        config = self.home / "config.toml"
+        config.write_text("[reviewer]\nmatch = 'bot'\nwants_feedback = true\nmax_rounds = 3\n")
+        self.assertEqual(p.load_config()["reviewer"]["kind"], p.FORGE)
+        self.connect()
+        found = p.load_config()["reviewer"]
+        self.assertEqual((found["kind"], found["match"], found["wants_feedback"], found["max_rounds"]),
+                         (p.LOCAL, "", False, 3))
+        config.write_text("[reviewer]\nkind = 'forge'\nmatch = 'bot'\n")
+        self.assertEqual((p.load_config()["reviewer"]["kind"], p.load_config()["reviewer"]["match"]), (p.FORGE, "bot"))
+        config.write_text("[reviewer]\nkind = 'other'\n")
+        with self.assertRaisesRegex(p.Fail, "reviewer.kind"):
+            p.load_config()
+
+    # Bugs caught: 0, False positives: 0
+    def test_only_a_finished_review_of_the_head_lets_a_pr_merge(self):
+        self.connect()
+        args = merge_args()
+        self.save(1, OLD)
+        rc, out = run(p.cmd_merge, self.api(), **args)
+        self.assertEqual(rc, 1)
+        self.assertIn("run `local-autoreviewer review`", out)
+        self.save(2, HEAD, state="failed")
+        self.assertEqual(run(p.cmd_merge, self.api(), **args)[0], 1)
+        self.save(3, HEAD)
+        api = self.api()
+        self.assertEqual(run(p.cmd_merge, api, **args)[0], 0)  # without a reply on the PR
+        self.assertIn(("merge", 7, HEAD, "squash", True), api.calls)
+
+    # Bugs caught: 0, False positives: 0
+    def test_status_and_review_show_those_of_the_branch_and_skip_others(self):
+        self.connect()
+        self.save(1, OLD)
+        self.save(2, HEAD)
+        self.save(3, "c" * 40, repo="forge.test/owner/another")
+        self.save(4, "d" * 40, branch="feat/b")
+        self.save(5, HEAD, finished_at="yesterday")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rc, out = run(p.cmd_status, self.api(), pr=7, json=False)
+            self.assertEqual(rc, 0)
+            self.assertIn("reviews: 2, latest (2 by codex)", out)
+            rc, out = run(p.cmd_review, self.api(), pr=7, all=True, full=False, max_chars=None, out=None)
+        self.assertEqual([line for line in out.splitlines() if line.startswith("#")], ["# Review 1", "# Review 2"])
+        self.assertIn("5/review.json", err.getvalue())
+
+    # Bugs caught: 0, False positives: 0
+    def test_which_reviews_belong_to_a_pr(self):
+        self.connect()
+        self.save(1, HEAD, branch="another-name")
+        self.save(2, OLD, repo="Owner/Repo")  # how the client writes a repo on github.com
+        self.save(3, OLD)
+        for host, same_repo, expected in (("github.com", True, [1, 2]), ("forge.test", True, [1, 3]),
+                                          ("forge.test", False, [1])):  # a fork's branch only has the same name
+            with self.subTest(host=host, same_repo=same_repo):
+                api = self.api(host, same_repo=same_repo)
+                self.assertEqual(sorted(r["id"] for r in p.saved_reviews(api, api.pr(7))), expected)
+
+    # Bugs caught: 0, False positives: 0
+    def test_wait_says_what_to_run_instead(self):
+        self.connect()
+        with self.assertRaisesRegex(p.Fail, "local-autoreviewer review"):
+            run(p.cmd_wait, self.api(), pr=7, timeout=0, interval=1, full=False)
 
 
 if __name__ == "__main__":

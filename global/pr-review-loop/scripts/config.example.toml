@@ -1,8 +1,12 @@
 # pr-review-loop machine settings. Copy to ~/.config/pr-review-loop/config.toml and edit.
-# Every key is optional; without a file, any review on the head commit satisfies the gate.
-# For local-autoreviewer, use the preset at the end instead.
+# Every key is optional. A machine that is connected to a review server (`local-autoreviewer connect`)
+# needs nothing under [reviewer] but max_rounds. Without a file, and without a server, any review on the
+# head commit satisfies the gate.
 
 [reviewer]
+# Where reviews come from: "local-autoreviewer" (the server), "forge" (a reviewer that posts on the PR), or
+# "auto": the server if this machine is connected to one. The keys below are for "forge", except max_rounds.
+kind = "auto"
 # Regex a review body must match to count as the automatic reviewer's. Needed when the
 # reviewer posts under your own account, so it can be told apart from human reviews.
 # Empty: every review counts.
@@ -45,11 +49,12 @@ hosts = ["github.com"]  # add GitHub Enterprise hosts here
 # merge_method = "merge"
 # ignore_checks = ["flaky-gui", "nightly (*)"]   # checks that never block a merge, required or not (globs work)
 
-# ---- Preset: local-autoreviewer, which posts its reviews as the owner's own account ----
+# ---- Preset: the first version of local-autoreviewer, which posts its reviews as the owner's own account ----
 # Uncomment these lines and make them the whole config file; every other key keeps its default.
 # (Added to the settings above they would be duplicate keys, which TOML refuses.)
 #
 # [reviewer]
+# kind = "forge"
 # match = 'local-autoreviewer'
 # sha_pattern = 'local-autoreviewer job=\d+ sha=(?P<sha>[0-9a-f]{7,40})'
 # wants_feedback = true
