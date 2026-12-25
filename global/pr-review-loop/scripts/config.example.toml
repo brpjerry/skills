@@ -48,17 +48,3 @@ hosts = ["github.com"]  # add GitHub Enterprise hosts here
 # [repos."owner/name"]
 # merge_method = "merge"
 # ignore_checks = ["flaky-gui", "nightly (*)"]   # checks that never block a merge, required or not (globs work)
-
-# ---- Preset: the first version of local-autoreviewer, which posts its reviews as the owner's own account ----
-# Uncomment these lines and make them the whole config file; every other key keeps its default.
-# (Added to the settings above they would be duplicate keys, which TOML refuses.)
-#
-# [reviewer]
-# kind = "forge"
-# match = 'local-autoreviewer'
-# sha_pattern = 'local-autoreviewer job=\d+ sha=(?P<sha>[0-9a-f]{7,40})'
-# wants_feedback = true
-# trim = ['<details>\s*<summary>\s*Proposed change.*?</details>', '_Feedback on this review\?.*']
-#
-# [posting]
-# first_line = "From: {model}"
