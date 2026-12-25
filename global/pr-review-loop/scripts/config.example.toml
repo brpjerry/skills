@@ -54,6 +54,7 @@ hosts = ["github.com"]  # add GitHub Enterprise hosts here
 # (Added to the settings above they would be duplicate keys, which TOML refuses.)
 #
 # [reviewer]
+# kind = "forge"
 # match = 'local-autoreviewer'
 # sha_pattern = 'local-autoreviewer job=\d+ sha=(?P<sha>[0-9a-f]{7,40})'
 # wants_feedback = true

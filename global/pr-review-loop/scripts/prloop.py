@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """prloop: pull request state, the automatic-review gate, and stack-aware merges on GitHub and Forgejo.
 
-Commands (run inside a checkout, or pass --repo):
+Commands (run inside a checkout, or pass -C; --repo if its remote isn't the PR's repo):
   doctor                 show the detected forge, repo, config and whether the API answers
   status <pr>            head, draft/mergeable, CI, reviews and whether one covers the head; exit 0 when it does
   wait <pr>              poll until a review covers the current head, then print it (exit 3 on timeout)
@@ -563,13 +563,17 @@ def reviews_of(api, pr):
 def saved_reviews(api, pr):
     """The reviews of a PR's head and branch that local-autoreviewer saved in this repository, for all its worktrees.
     They look like reviews on the forge."""
-    repo = api.slug if api.kind == "github" else f"{api.host.split(':')[0]}/{api.slug}"
-    folder = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=api.checkout)) / LOCAL
+    repo = api.slug if api.host == "github.com" else f"{api.host.split(':')[0]}/{api.slug}"
+    try:
+        folder = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=api.checkout)) / LOCAL
+    except Fail as e:
+        raise Fail(f"the reviews are saved in the checkout, so run this inside it or pass -C ({e})")
     found = []
     for file in folder.glob("*/review.json"):
         try:
             r = json.loads(file.read_text())
-            same_branch = r["branch"] == pr["head_ref"] and r["repo"].casefold() == repo.casefold()
+            same_branch = (pr["same_repo"] and r["branch"] == pr["head_ref"]  # a fork can have a branch of the same name
+                           and r["repo"].casefold() == repo.casefold())
             if r["state"] == "done" and (r["sha"] == pr["head_sha"] or same_branch):
                 at = datetime.fromtimestamp(r["finished_at"], timezone.utc).isoformat()
                 found.append({"id": r["id"], "author": r["reviewer"], "state": "COMMENT", "commit": r["sha"],

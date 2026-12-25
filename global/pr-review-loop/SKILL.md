@@ -9,7 +9,7 @@ The loop: **push → get a review of that exact commit → verify each finding �
 
 **Where reviews come from:** `prloop.py doctor` says it. `local-autoreviewer` is a server of the owner's that reviews pushed branches on request. Its reviews come back to you and never appear on the forge, and it needs no PR. The steps below are for it. If doctor says `posts on the PR`, read `references/forge-reviewer.md` first, which replaces some of them.
 
-`scripts/prloop.py` (in this skill's directory, stdlib Python) does the forge work the same way on GitHub (through `gh api`) and Forgejo (through the API token `fj` stored). Run it inside the checkout, or pass `--repo OWNER/NAME` (GitHub) or `--repo HOST/OWNER/NAME`.
+`scripts/prloop.py` (in this skill's directory, stdlib Python) does the forge work the same way on GitHub (through `gh api`) and Forgejo (through the API token `fj` stored). Run it inside the checkout, or pass `-C <checkout>`. If the PR isn't in the repo of the remote `origin`, add `--repo OWNER/NAME` (GitHub) or `--repo HOST/OWNER/NAME`.
 
 | Command | Does |
 |---|---|
@@ -18,7 +18,7 @@ The loop: **push → get a review of that exact commit → verify each finding �
 | `prloop.py review N [--all] [--out FILE]` | Prints the latest review of the PR's branch, or all of them, or saves it to a file. |
 | `prloop.py merge N [--dry-run] [--method M]` | Refuses unless a review covers the head, the PR is open, not a draft and conflict-free, and the checks its base branch requires have passed. Prints CI either way. Retargets PRs stacked on it, merges pinned to the reviewed head, and deletes the branch if nothing needs it any more. In a GitHub stack it checks every open PR below N too and merges them all in one go. |
 
-**CI.** `status`, `wait` and `merge` always show failed, unfinished and missing checks. Only a check the base branch requires blocks a merge (GitHub rulesets and classic branch protection, Forgejo's required status checks); the rest get a `NOTICE`, and so does a branch that requires none. If the required list can't be read, `merge` refuses. A per-repo `ignore_checks` in the config lists checks that never block.
+**CI.** `status` and `merge` always show failed, unfinished and missing checks. Only a check the base branch requires blocks a merge (GitHub rulesets and classic branch protection, Forgejo's required status checks); the rest get a `NOTICE`, and so does a branch that requires none. If the required list can't be read, `merge` refuses. A per-repo `ignore_checks` in the config lists checks that never block.
 
 `status`, `review` and `merge` find the reviews in the checkout's `.git/local-autoreviewer/`, where every worktree of it saves them. If a review was asked for on another machine or in another clone, run `local-autoreviewer review` here too: it gets the same review at once.
 

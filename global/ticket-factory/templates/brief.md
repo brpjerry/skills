@@ -53,8 +53,8 @@ branch, base, whether to open the PR ready or as a draft, and the first line for
 - Commit style: {commit_style}. End commit messages with the attribution your session gives you.
 - Push, then run the review loop with the **pr-review-loop** skill, which says when to open the PR. Your
   dispatch says whether it is ready or stays a draft. {If review_loop = "orchestrator": instead stop after
-  pushing, and say in the report whether you could open the PR. Review texts will be given to you as files,
-  and you don't post on the PR.}
+  pushing and report. Review texts will be given to you as files, and you'll be told when to open the PR.
+  If the reviewer posts on PRs, open the PR before you report, or say that you can't.}
 - PR body: the first line from your dispatch, then `## Summary`, `## Verification of reported issues`
   (if any), `## Verification` (commands, results, test counts), `## Live verification needed` (if any),
   then the attribution.
