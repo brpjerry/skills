@@ -8,7 +8,7 @@ They live in `~/.config/pr-review-loop/config.toml`; `scripts/config.example.tom
 
 ## Ready or draft
 
-Marking a PR ready is what starts the reviewer. Open it ready only when it is done and you're about to run the loop. Everything else is a draft, including every PR in a stack except the bottom one. A stack that is all ready gets re-reviewed after every rebase.
+Marking a PR ready is what starts the reviewer. Open it ready only when it is done and you're about to run the loop. Everything else is a draft, including every PR in a stack except the bottom one. A stack that is all ready gets re-reviewed after every rebase. In step 6, mark a stacked PR ready before starting its loop (or before waiting on upper PRs in a GitHub stack), not after.
 
 ## Wait for the review, instead of step 2
 
