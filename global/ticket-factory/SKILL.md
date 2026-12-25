@@ -70,7 +70,7 @@ Use this when agents can't reach the review server or the forge API. When an age
 1. Get the review in the ticket's worktree, following pr-review-loop step 2, and copy it to `artifacts/factory/reviews/<ID>-<round>.md`. If the reviewer posts on PRs, open the PR if the agent couldn't, run `prloop.py watch --every 60` as a monitor, and save each review with `prloop.py review N --out <that file>`.
 2. Triage it yourself, following pr-review-loop step 3. Record batch decisions in the ledger.
 3. Send any accepted fixes to the ticket's agent with the file path.
-4. Send the verdicts to the review server yourself once the agent has pushed (or right away if nothing was fixed). If the reviewer posts on PRs, post the reply yourself instead.
+4. For a server review with findings, send the verdicts yourself once the agent has pushed the fixes (or right away if nothing was fixed). If the reviewer posts on PRs, post the reply yourself every round.
 5. When a head is reviewed clean, have the agent open the PR, or open it yourself if agents can't.
 
 ## When an agent reports
