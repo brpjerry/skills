@@ -62,7 +62,7 @@ Read the whole review: every severity, nits, test gaps and questions. The review
 - **Use its patches with care.** `local-autoreviewer patch <id> <n> | git apply` applies the fix of finding *n*. Read it first, and keep it only if it is what you would have written. Run the checks afterward.
 - **Real but outside this PR's scope:** decline it here and record it as a follow-up for the owner (or the orchestrator).
 - **Don't argue.** You don't need to convince the reviewer. A finding you already declined stays declined when it comes back, unless the new reasoning shows a bug you missed.
-- **Tell the server what you decided**, once for each of its reviews that has findings, after pushing the fixes. The owner's status page then shows which findings were declined, and why. Reviews that were posted on the PR get their answer there instead. A line for each finding: its number, a verdict (`fixed`, `declined`, `false-positive`, `deferred`) and a reason, which only `fixed` can do without.
+- **Tell the server what you decided**, once for each of its reviews that has findings, after pushing the fixes (or right away if nothing was fixed). The owner's status page then shows which findings were declined, and why. Reviews that were posted on the PR get their answer there instead. A line for each finding: its number, a verdict (`fixed`, `declined`, `false-positive`, `deferred`) and a reason, which only `fixed` can do without.
 
   ```
   local-autoreviewer feedback <id> <<'END'
