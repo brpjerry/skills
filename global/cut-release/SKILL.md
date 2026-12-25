@@ -45,7 +45,7 @@ When files must change (new version, required release notes, or packaging fixes)
 4. Validate locally before pushing:
    - If a local checkout of `brpjerry/workflows` is available (e.g. `../workflows`), run `python3 ../workflows/scripts/preflight.py --check-sync ...` (and `--tag <tag> --allow-pkgrel-override true` as applicable).
    - Run the repo's fast unit/lint checks and `shellcheck packaging/arch/*.sh` if packaging changed.
-5. Push, open a PR targeting `<default>`, run `pr-review-loop` (wait for `.github/workflows/ci.yml` + autoreview + feedback), squash-merge when authorized, and fast-forward local `<default>` to `origin/<default>`.
+5. Push, take the branch through `pr-review-loop` to a PR targeting `<default>`, wait for `.github/workflows/ci.yml`, squash-merge when authorized, and fast-forward local `<default>` to `origin/<default>`.
 
 ### 1.4 Verify the prior-CI gate before tagging
 Whenever `skip-ci=true`, `release-preflight.yml` (`require-ci-passed: 'auto'`) verifies:
@@ -101,10 +101,10 @@ n5pro-arch-build --snapshot-only
 ### 2.4 PR → CI → Squash-merge → Verify publish
 Derive `<host>` from the Forgejo remote URL (e.g. `forge.internal`).
 
-1. Branch off `origin/<default>`, commit, push, and open a PR (`fj pr create -H <host> -r OWNER/REPO --base <default> --head <branch> "<title>" --body-file <file>`). Run `pr-review-loop` if the repo is autoreviewed.
+1. Branch off `origin/<default>`, commit, push, run the review part of `pr-review-loop` if the repo is autoreviewed, and open a PR (`fj pr create -H <host> -r OWNER/REPO --base <default> --head <branch> "<title>" --body-file <file>`).
 2. Verify PR CI succeeds via `fj actions tasks -H <host> -r OWNER/REPO` (avoid `fj pr status`).
 3. **Squash-merge:**
-   - If the repo is autoreviewed, merge through `pr-review-loop` (`prloop.py merge <id> --method squash`) so the reviewed-head gate, feedback check, and stacked-PR retargeting are enforced.
+   - If the repo is autoreviewed, merge through `pr-review-loop` (`prloop.py merge <id> --method squash`) so the reviewed-head gate and stacked-PR retargeting are enforced.
    - Only on Forgejo repos without an automatic reviewer, merge directly with `fj pr merge -H <host> OWNER/REPO#<id> --method squash --delete` (or `fj pr merge <id> --method squash --delete` inside the checkout).
    - Always squash-merge so first-parent `vcs` commit counts stay strictly monotonic.
 4. Watch the post-merge default-branch `push` workflow (`plan` → `build` → `publish`) through `success` via `fj actions tasks -H <host> -r OWNER/REPO`.

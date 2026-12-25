@@ -10,6 +10,9 @@ Commands (run inside a checkout, or pass --repo):
   merge <pr>             gate check (review and required CI checks), retarget PRs stacked on it, merge, delete its branch;
                          in a GitHub stack: check it and every open PR below it, and merge them together
 
+Reviews come from local-autoreviewer on a machine that is connected to its server: it saves them in the repository, and
+nothing about them is on the forge. Otherwise they are the ones that a reviewer posts on the PR.
+
 Exit codes: 0 ok, 1 gate not met or merge refused, 2 usage/config/API error, 3 timeout, 4 PR not open.
 Machine settings: ~/.config/pr-review-loop/config.toml (see config.example.toml next to this script).
 Standard library only; GitHub calls go through `gh api`, Forgejo calls use the token `fj` stored, or an env var.
@@ -30,8 +33,10 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+LOCAL, FORGE = "local-autoreviewer", "forge"  # where reviews come from
 DEFAULTS = {
     "reviewer": {
+        "kind": "auto",         # LOCAL, FORGE, or auto: LOCAL where its client is connected to a server
         "match": "",            # regex a review body must match to count as the reviewer's; empty: every review
         "sha_pattern": "",      # regex with group `sha` naming the reviewed commit; empty: the review's commit_id
         "feedback_marker": "Review feedback",
@@ -115,7 +120,19 @@ def load_config(path=None):
             cfg = merge_dicts(DEFAULTS, tomllib.loads(path.read_text()))
         except tomllib.TOMLDecodeError as e:
             raise Fail(f"{path}: {e}")
-    return cfg
+    kind = cfg["reviewer"]["kind"]
+    if kind == "auto":
+        kind = LOCAL if client_config().is_file() else FORGE
+    if kind not in (LOCAL, FORGE):
+        raise Fail(f"{path}: reviewer.kind is auto, {LOCAL} or {FORGE}, not {kind!r}")
+    # The other settings are about telling reviews on the forge apart and answering them there.
+    forge_only = {key: DEFAULTS["reviewer"][key] for key in ("match", "sha_pattern", "wants_feedback", "trim")}
+    return merge_dicts(cfg, {"reviewer": {"kind": kind, **(forge_only if kind == LOCAL else {})}})
+
+
+def client_config():
+    """The settings that local-autoreviewer's client writes when it connects this machine to a server."""
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "local-autoreviewer/client.toml"
 
 
 def parse_remote(url):
@@ -163,6 +180,12 @@ def git(*args, cwd=None):
 
 def detect(args, cfg):
     """Build the API client for --repo, or for the checkout's remote."""
+    api = find_api(args, cfg)
+    api.checkout = args.C
+    return api
+
+
+def find_api(args, cfg):
     if args.repo:
         parts = args.repo.split("/")
         if len(parts) == 2:
@@ -188,6 +211,7 @@ def detect(args, cfg):
 
 class Api:
     kind = "?"
+    checkout = None  # the directory to look for saved reviews in, if not the current one
 
     def __init__(self, slug, host, cfg):
         self.slug, self.host, self.cfg = slug, host, cfg
@@ -526,6 +550,35 @@ def norm_check(name, result, app=None):
     return {"name": name, "state": state, "app": app}
 
 
+# ---------------------------------------------------------------- where reviews come from
+
+def is_local(api):
+    return api.cfg["reviewer"].get("kind") == LOCAL
+
+
+def reviews_of(api, pr):
+    return saved_reviews(api, pr) if is_local(api) else api.reviews(pr["number"])
+
+
+def saved_reviews(api, pr):
+    """The reviews of a PR's head and branch that local-autoreviewer saved in this repository, for all its worktrees.
+    They look like reviews on the forge."""
+    repo = api.slug if api.kind == "github" else f"{api.host.split(':')[0]}/{api.slug}"
+    folder = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=api.checkout)) / LOCAL
+    found = []
+    for file in folder.glob("*/review.json"):
+        try:
+            r = json.loads(file.read_text())
+            same_branch = r["branch"] == pr["head_ref"] and r["repo"].casefold() == repo.casefold()
+            if r["state"] == "done" and (r["sha"] == pr["head_sha"] or same_branch):
+                at = datetime.fromtimestamp(r["finished_at"], timezone.utc).isoformat()
+                found.append({"id": r["id"], "author": r["reviewer"], "state": "COMMENT", "commit": r["sha"],
+                              "body": file.with_name("review.md").read_text(), "at": at})
+        except (OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+            print(f"warning: skipped {file}: {e!r}", file=sys.stderr)
+    return found
+
+
 # ---------------------------------------------------------------- gate logic (pure)
 
 def when(ts):
@@ -668,7 +721,9 @@ def merge_refusal(pr, g, force, rcfg):
     if pr["mergeable"] is False:
         return f"#{pr['number']} has conflicts; rebase it first"
     if not force and not g["reviewed"]:
-        return f"no review covers head {pr['head_sha'][:10]} of #{pr['number']} yet (wait for it, or --force)"
+        how = (f"in a checkout of {pr['head_ref']} run `{LOCAL} review`, which also gets one that was asked for elsewhere"
+               if rcfg.get("kind") == LOCAL else "wait for it")
+        return f"no review covers head {pr['head_sha'][:10]} of #{pr['number']} yet ({how}, or --force)"
     if not force and rcfg.get("wants_feedback") and not g["latest_answered"]:
         return f"the latest review of #{pr['number']} has no '{rcfg.get('feedback_marker')}' reply yet (post it, or --force)"
     return None
@@ -686,7 +741,8 @@ def show_status(api, pr, g, kids, ci, out=None):
         print(f"  stack: {stack['position']} of {stack['size']} from the bottom of GitHub stack {stack['number']} "
               f"on {pr['target']}", file=out)
     latest = g["latest"]
-    print(f"  reviews: {g['rounds']}" + (f", latest {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
+    who = f" ({latest['id']} by {latest['author']})" if latest and is_local(api) else ""
+    print(f"  reviews: {g['rounds']}" + (f", latest{who} {local_time(latest['at'])} covers {g['latest_sha'][:10] or '?'}" if latest else ""), file=out)
     if api.cfg["reviewer"].get("wants_feedback"):
         print(f"  feedback comments: {g['feedback_comments']}; latest review answered: {g['latest_answered']}", file=out)
     for line in ci_lines(pr, ci):
@@ -698,7 +754,7 @@ def show_status(api, pr, g, kids, ci, out=None):
 
 def load(api, n):
     pr = api.pr(n)
-    return pr, gate(pr, api.reviews(n), api.comments(n), api.cfg["reviewer"])
+    return pr, gate(pr, reviews_of(api, pr), [] if is_local(api) else api.comments(n), api.cfg["reviewer"])
 
 
 def load_ci(api, pr):
@@ -720,8 +776,12 @@ def cmd_doctor(api, _args):
     print(f"forge: {api.kind}  host: {api.host}  repo: {api.slug}")
     print(f"config: {config_path()} ({'found' if config_path().is_file() else 'not found, using defaults'})")
     r = api.cfg["reviewer"]
-    print(f"reviewer: match={r['match'] or '(any review)'} sha={'pattern' if r['sha_pattern'] else 'commit_id'} "
-          f"wants_feedback={r['wants_feedback']} timeout={r['timeout_minutes']}m max_rounds={r['max_rounds']}")
+    if is_local(api):
+        print(f"reviewer: {LOCAL} (check it with `{LOCAL} doctor`), max_rounds={r['max_rounds']}; nothing is posted")
+    else:
+        print(f"reviewer: posts on the PR, match={r['match'] or '(any review)'} "
+              f"sha={'pattern' if r['sha_pattern'] else 'commit_id'} "
+              f"wants_feedback={r['wants_feedback']} timeout={r['timeout_minutes']}m max_rounds={r['max_rounds']}")
     print(f"merge: method={api.repo_cfg().get('merge_method', api.cfg['merge']['method'])} "
           f"delete_branch={api.cfg['merge']['delete_branch']} "
           f"ignore_checks={api.repo_cfg().get('ignore_checks', [])}")
@@ -754,7 +814,7 @@ def print_review(api, review, full, limit=None):
 
 
 def cmd_review(api, args):
-    revs = reviewer_reviews(api.reviews(args.pr), api.cfg["reviewer"])
+    revs = reviewer_reviews(reviews_of(api, api.pr(args.pr)), api.cfg["reviewer"])
     if not revs:
         print(f"no reviews on #{args.pr}", file=sys.stderr)
         return 1
@@ -771,6 +831,9 @@ def cmd_review(api, args):
 
 def cmd_wait(api, args):
     rcfg = api.cfg["reviewer"]
+    if is_local(api):
+        raise Fail(f"reviews aren't posted on the PR here. In a checkout of its branch, run `{LOCAL} review`, which waits "
+                   "for the review and prints it")
     minutes = rcfg["timeout_minutes"] if args.timeout is None else args.timeout
     deadline = time.monotonic() + 60 * minutes
     interval = args.interval or rcfg["poll_seconds"]
@@ -1045,7 +1108,7 @@ def main(argv=None):
     try:
         cfg = load_config()
         api = detect(args, cfg)
-        if args.cmd in ("status", "wait", "merge") and not config_path().is_file():
+        if args.cmd in ("status", "wait", "merge") and not config_path().is_file() and cfg["reviewer"]["kind"] == FORGE:
             print(f"warning: no config at {config_path()}, so any review of the head counts, even your own, and a merge "
                   "needs no reply to it (see config.example.toml next to this script)", file=sys.stderr)
         return globals()[f"cmd_{args.cmd}"](api, args)

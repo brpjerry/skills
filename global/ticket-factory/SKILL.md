@@ -5,7 +5,7 @@ description: Orchestrate a backlog as a "software factory". Break the work into 
 
 # ticket-factory
 
-You are the orchestrator. You write and check tickets, start agents, merge, and keep the record. Agents implement. The owner decides at gates. Per-PR work (opening, waiting for reviews, triage, replies, merging stacks) follows the **pr-review-loop** skill and its `prloop.py`, a sibling of this skill's directory (`<this dir>/../pr-review-loop/scripts/prloop.py`).
+You are the orchestrator. You write and check tickets, start agents, merge, and keep the record. Agents implement. The owner decides at gates. Per-PR work (getting reviews, triage, opening, merging stacks) follows the **pr-review-loop** skill and its `prloop.py`, a sibling of this skill's directory (`<this dir>/../pr-review-loop/scripts/prloop.py`).
 
 Everything durable lives in the repo's git-ignored `artifacts/`, not in a scratch or temp directory (those get wiped) and not in memory:
 
@@ -61,24 +61,24 @@ For each ticket whose dependencies are merged (or whose stack parent has pushed 
    - for a stack child, what the parent changes.
 4. **Ledger.** Record the ticket, branch, worktree, agent id and state.
 
-Then don't watch or poll the agents; their completion reaches you. Meanwhile answer their questions, keep the ledger current, and, with `review_loop = "orchestrator"`, run `prloop.py watch --every 60` as a monitor.
+Then don't watch or poll the agents; their completion reaches you. Meanwhile answer their questions and keep the ledger current.
 
 ### review_loop = "orchestrator"
 
-Use this when agents can't reach the forge API. When a review of a head arrives:
+Use this when agents can't reach the review server or the forge API. When an agent has pushed:
 
-1. Save it with `prloop.py review N --out artifacts/factory/reviews/pr<N>-<round>.md`.
+1. Get the review in the ticket's worktree with `local-autoreviewer review`, in the background, and copy it to `artifacts/factory/reviews/<ID>-<round>.md`. If the reviewer posts on PRs, run `prloop.py watch --every 60` as a monitor instead, and save each review with `prloop.py review N --out <that file>`.
 2. Triage it yourself, following pr-review-loop step 3. Record batch decisions in the ledger.
 3. Send the accepted fixes to the ticket's agent with the file path.
-4. Post the reply yourself.
+4. If the reviewer posts on PRs, post the reply yourself.
 
 ## When an agent reports
 
 1. Read its report. If it says `BLOCKED` or `DONE_WITH_CONCERNS`, decide: fix it, re-ticket it, or take it to the owner.
-2. **Gate check:** `prloop.py status N` must show the head reviewed, and it shows CI. Also check that the reply to that round exists, and that nothing in the latest review calls for a fix. Never merge right after a push. If the agent's wait is still running when it reports, it will pick the review up itself, so don't post feedback on its behalf; you'd create duplicate comments.
+2. **Gate check:** `prloop.py status N` must show the head reviewed, and it shows CI. Read the latest review with `prloop.py review N` and check that nothing in it calls for a fix beyond what the agent's report declines with a good reason. If the reviewer posts on PRs, check that the reply to that round exists, too. Never merge right after a push. If the agent's wait is still running when it reports, it will pick the review up itself, so don't answer on its behalf.
 3. Skim the diff for scope creep and for decisions the owner should hear about. Note those in the ledger.
 4. Merge with `prloop.py merge N`. It refuses while a check the base branch requires has failed or is unfinished: send a failure back to the ticket's agent, and wait for a running check. Other failed or unfinished checks only print a `NOTICE`; note in the ledger what you merged over. If the PR is in a GitHub stack, this merges every open PR below it too, once all of them pass the gate, so do steps 1 to 3 for each of them first. Then fetch and fast-forward the base, and run the checks on it. A failure on the base comes before anything else.
-5. **Stacks and lanes:** send each stacked child's agent the rebase line that `merge` printed, and tell it to mark the PR ready. In a GitHub stack, GitHub rebases the next PR itself: have its agent wait for that, fetch, move its worktree to the rebased branch, mark the PR ready and start its review loop. Parallel tickets touching the same files will need a rebase after each merge; the ticket's own agent does it.
+5. **Stacks and lanes:** send each stacked child's agent the rebase line that `merge` printed, and tell it to run its review loop and then mark the PR ready. In a GitHub stack, GitHub rebases the next PR itself: have its agent wait for that, fetch, move its worktree to the rebased branch, and go on the same way. Parallel tickets touching the same files will need a rebase after each merge; the ticket's own agent does it.
 6. Update the ledger, record follow-ups in `FOLLOWUPS.md`, and dispatch whatever just became unblocked.
 
 ## Gates
