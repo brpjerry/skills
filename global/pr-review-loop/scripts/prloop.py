@@ -43,7 +43,7 @@ DEFAULTS = {
         "wants_feedback": False,
         "trim": [],
         "timeout_minutes": 75,
-        "max_rounds": 5,
+        "max_rounds": 10,
         "poll_seconds": 45,
     },
     "posting": {"first_line": ""},
