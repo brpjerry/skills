@@ -24,7 +24,7 @@ trim = []
 timeout_minutes = 75
 poll_seconds = 45
 # Review rounds before you stop and hand the PR back with what is still open.
-max_rounds = 5
+max_rounds = 10
 
 [posting]
 # First line of every PR body and comment you post; {model} is your model's name.
